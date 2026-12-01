@@ -389,14 +389,16 @@ fn event_loop(
         if details.in_flight() == 0 {
             prefetch_neighbours(&mut details, &app);
         }
-        let loaded_before = details.loaded();
+        let had_detail = wanted
+            .as_ref()
+            .is_some_and(|hash| details.get(hash).is_some());
         for (hash, error) in details.poll() {
             dirty = true;
             if Some(&hash) == wanted.as_ref() {
                 app.fail(error);
             }
         }
-        if details.loaded() != loaded_before
+        if !had_detail
             && wanted
                 .as_ref()
                 .is_some_and(|hash| details.get(hash).is_some())
