@@ -12,8 +12,8 @@ use crate::graph::Row;
 use crate::render::kitty::{self, IdAllocator, ImageId};
 use crate::render::pixels::{Geometry, NodeLook, draw_window};
 
-pub const TILE_COMMITS: usize = 32;
-const KEPT_TILES: usize = 12;
+pub const TILE_COMMITS: usize = 16;
+const KEPT_TILES: usize = 16;
 
 pub type Avatars = HashMap<String, Arc<RgbaImage>>;
 
