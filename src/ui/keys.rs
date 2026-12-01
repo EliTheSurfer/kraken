@@ -15,7 +15,7 @@ pub fn action_for(key: KeyEvent, mode: InputMode) -> Option<Action> {
         InputMode::Confirm => {
             return Some(Action::Confirm(matches!(
                 key.code,
-                KeyCode::Char('y' | 'Y')
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter
             )));
         }
         InputMode::Normal => {}
@@ -179,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn space_checks_out_and_a_confirmation_only_accepts_y() {
+    fn space_checks_out_and_a_confirmation_accepts_y_or_enter() {
         assert_eq!(
             action_for(key(KeyCode::Char(' ')), InputMode::Normal),
             Some(Action::Checkout)
@@ -194,7 +194,7 @@ mod tests {
         );
         assert_eq!(
             action_for(key(KeyCode::Enter), InputMode::Confirm),
-            Some(Action::Confirm(false))
+            Some(Action::Confirm(true))
         );
     }
 

@@ -222,7 +222,7 @@ fn draw_confirmation(frame: &mut Frame, message: &str, full: Rect) {
             format!(" {message}"),
             Style::default().fg(Color::White),
         )),
-        Line::from(Span::styled(" [y/N]", Style::default().fg(HEADER))),
+        Line::from(Span::styled(" [Y/n]", Style::default().fg(HEADER))),
     ];
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
@@ -749,7 +749,7 @@ pub fn hints(app: &App) -> Vec<Hint> {
         return vec![("j/k", "scroll"), ("?/esc/q", "close help")];
     }
     if app.confirm.is_some() {
-        return vec![("y", "confirm"), ("any other key", "cancels")];
+        return vec![("y/enter", "confirm"), ("any other key", "cancels")];
     }
     if let Some(picker) = &app.picker {
         return match picker.purpose {
@@ -1425,7 +1425,7 @@ mod tests {
         });
         let text = screen_text(&render(&app, 160, None));
         assert!(text.contains("Reset staging to origin/staging?"), "{text}");
-        assert!(text.contains("[y/N]"), "{text}");
+        assert!(text.contains("[Y/n]"), "{text}");
     }
 
     #[test]
@@ -1501,7 +1501,7 @@ mod tests {
             message: "Reset?".to_string(),
             action: PendingAction::Checkout("x".to_string()),
         });
-        assert!(last_line(&render(&app, 160, None)).contains("y confirm"));
+        assert!(last_line(&render(&app, 160, None)).contains("y/enter confirm"));
     }
 
     #[test]

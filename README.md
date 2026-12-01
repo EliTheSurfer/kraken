@@ -125,7 +125,7 @@ branches, a list lets you pick one.
 | remote branch with no local branch | `git switch --create <branch> --track <remote>/<branch>` |
 | remote branch with a local branch | switch to the local branch if needed, then `git reset --keep <remote>/<branch>` |
 
-The reset always asks for confirmation (`y`, anything else cancels) and says how many
+The reset always asks for confirmation (`y` or `enter`, anything else cancels) and says how many
 local commits would be dropped. `--keep` preserves uncommitted changes and refuses rather
 than overwrite them; dropped commits stay reachable through `git reflog`. When git refuses
 an action, its message appears in the status bar.
