@@ -4,9 +4,13 @@ A terminal view of a git repository's history, drawn like GitKraken: branch and
 tag labels, a colored lane graph with curved merge lines and author avatars, commit
 messages, dates, and a detail panel with the files each commit changed.
 
-The graph is drawn in pixels through the kitty graphics protocol (Ghostty, kitty, WezTerm,
-and herdr inside a compatible terminal). Other terminals get the same graph drawn with
-Unicode lane characters.
+The graph is drawn in pixels through the kitty graphics protocol (Ghostty, kitty, Rex, and
+herdr inside a compatible terminal). Other terminals get the same graph drawn with Unicode
+lane characters.
+
+The pixel graph is sent to the terminal once per block of 16 commits and then addressed with
+kitty unicode placeholders, so moving and scrolling only rewrite text: holding `j` costs a few
+kilobytes per row instead of a new image, and stays smooth through multiplexers.
 
 ## Install
 
@@ -40,12 +44,17 @@ kraken --text     # force the Unicode graph, no images
 |---|---|
 | `j` / `k`, `↓` / `↑` | next / previous commit |
 | `g` / `G` | first / last commit |
-| `ctrl-d` / `ctrl-u` | half page down / up |
+| `ctrl-d` / `ctrl-u` | half page down / up, the view moves with the selection |
+| `ctrl-f` / `ctrl-b`, `PgDn` / `PgUp` | page down / up |
+| `ctrl-e` / `ctrl-y` | scroll the view, the selection stays put |
+| `z` | center the view on the selection |
 | `]` / `[` | next / previous commit carrying a branch or tag |
-| `/` | fuzzy find a commit (message, hash, author), branch or tag; arrows to move, `enter` to jump |
+| `/` | fuzzy find a commit (message, hash, author), branch or tag; `enter` to jump |
+| `n` / `N` | next / previous commit matched by the last `/` |
 | `b` | fuzzy find a branch or tag only |
 | `shift-enter` | in `/` or `b`, check out the highlighted branch (same rules as `space`) |
 | `h` | jump to the checked-out commit |
+| `y` / `Y` | copy the commit hash / subject (OSC 52, and `pbcopy` locally on macOS) |
 | `enter` | review the selected commit in [tuicr](https://github.com/agavra/tuicr); kraken comes back when tuicr closes |
 | `tab` | focus the detail panel: `j` / `k` move through the changed files, `enter` reviews the commit in tuicr, `tab` again to return |
 | `space` | check out a branch of the selected commit (see below) |
@@ -54,16 +63,27 @@ kraken --text     # force the Unicode graph, no images
 | `x` | abort a rebase in progress |
 | `f` | fetch now |
 | `d` | show or hide the detail panel |
+| `<` / `>` | narrow / widen the graph column |
 | `esc` / `backspace` | back: close the list, leave the panel |
 | `?` | show / hide every keybinding |
 | `q` | quit |
 
-The bottom line always lists the keys available in the current context.
+In the `/` and `b` lists, move with the arrows, `ctrl-n` / `ctrl-p`, `ctrl-j` / `ctrl-k` or
+`tab`, jump ten entries with `PgDn` / `PgUp`, and clear the filter with `ctrl-u`. The list
+border shows how many entries match.
+
+The bottom line lists the keys available in the current context, most useful first, and keeps
+`? help` when the terminal is narrow. The selection keeps three commits of context above and
+below it, and jumps (`/`, `b`, `h`, `n`) center their target when it is off screen.
 
 The detail panel is shown when the terminal is at least 120 columns wide.
 
 Each commit row shows up to two branches or tags, one per line, and `+N` when it has more.
-The selected commit's row grows to list all of them.
+On the selected commit the others open in a dropdown over the branch column, so the rows
+below never move.
+
+The graph column grows to fit the widest lanes seen on screen and never shrinks back while
+you scroll, so the messages stay in place; `<` and `>` set its width by hand.
 
 ## Avatars
 

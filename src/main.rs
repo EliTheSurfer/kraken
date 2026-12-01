@@ -46,6 +46,7 @@ const FETCH_INTERVAL: Duration = Duration::from_secs(60);
 const TALL_ROW_LINES: u16 = 2;
 const BUSY_POLL: Duration = Duration::from_millis(16);
 const IDLE_POLL: Duration = Duration::from_millis(100);
+const PREFETCH_STEPS: [isize; 6] = [1, -1, 2, 3, -2, 4];
 const SPIN_EVERY: Duration = Duration::from_millis(100);
 const NOTE_LIFETIME: Duration = Duration::from_secs(5);
 const ERROR_LIFETIME: Duration = Duration::from_secs(10);
@@ -368,11 +369,22 @@ fn event_loop(
         if let Some(hash) = &wanted {
             details.want(hash);
         }
+        if details.in_flight() == 0 {
+            prefetch_neighbours(&mut details, &app);
+        }
+        let loaded_before = details.loaded();
         for (hash, error) in details.poll() {
             dirty = true;
             if Some(&hash) == wanted.as_ref() {
                 app.fail(error);
             }
+        }
+        if details.loaded() != loaded_before
+            && wanted
+                .as_ref()
+                .is_some_and(|hash| details.get(hash).is_some())
+        {
+            dirty = true;
         }
         let file_count = wanted
             .as_ref()
@@ -462,6 +474,17 @@ fn event_loop(
         let _ = terminal.backend_mut().flush();
     }
     outcome
+}
+
+fn prefetch_neighbours(details: &mut DetailLoader, app: &App) {
+    let neighbour = PREFETCH_STEPS
+        .iter()
+        .filter_map(|step| app.selected.checked_add_signed(*step))
+        .filter_map(|index| app.commits.get(index))
+        .find(|commit| details.get(&commit.hash).is_none() && !details.has_failed(&commit.hash));
+    if let Some(commit) = neighbour {
+        details.want(&commit.hash);
+    }
 }
 
 fn image_seed() -> u32 {

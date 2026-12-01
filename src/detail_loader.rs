@@ -103,6 +103,14 @@ impl<T: Send + 'static> BackgroundLoader<T> {
         self.loaded.get(key)
     }
 
+    pub fn loaded(&self) -> usize {
+        self.loaded.len()
+    }
+
+    pub fn has_failed(&self, key: &str) -> bool {
+        self.failed.contains(key)
+    }
+
     pub fn in_flight(&self) -> usize {
         self.in_flight.len()
     }
