@@ -10,11 +10,13 @@ use ratatui_image::protocol::Protocol;
 use super::finder::EntryKind;
 use super::state::{App, Focus, PickerPurpose};
 use crate::git::{Detail, Head, Ref, RefBadge, RefKind, ref_badges};
+use crate::render::kitty::place_row;
 use crate::render::palette::rgb;
 use crate::render::text::{render_continuation, render_row};
+use crate::render::tiles::TileLookup;
 
 pub enum GraphWidget<'a> {
-    Pixels(&'a Protocol),
+    Tiles(&'a TileLookup),
     Text,
 }
 
@@ -74,14 +76,8 @@ const BRANCH_ICON: &str = "\u{e725}";
 const RESET_ICON: &str = "\u{f0e2}";
 const PANEL_TEXT: Color = Color::Rgb(200, 204, 214);
 
-pub fn graph_columns(app: &App, rows_visible: usize, main_width: u16) -> u16 {
-    let end = (app.offset + rows_visible).min(app.rows.len());
-    let lanes = app.rows[app.offset.min(end)..end]
-        .iter()
-        .map(|row| row.width)
-        .max()
-        .unwrap_or(1)
-        .max(1) as u16;
+pub fn graph_columns(app: &App, main_width: u16) -> u16 {
+    let lanes = u16::try_from(app.graph_lanes.max(1)).unwrap_or(u16::MAX);
     let lane_cells = app.lane_cells.max(1);
     let cap = ((main_width as f32 * GRAPH_MAX_SHARE) as u16 / lane_cells).max(1);
     let min_width = (main_width as f32 * GRAPH_MIN_SHARE) as u16;
@@ -145,7 +141,7 @@ pub fn visible_rows(app: &App, height: u16) -> usize {
 
 pub fn graph_area(app: &App, full: Rect) -> Rect {
     let (_, main, _, _) = areas(app, full);
-    let width = graph_columns(app, visible_rows(app, main.height), main.width);
+    let width = graph_columns(app, main.width);
     Rect {
         x: main.x + ref_column(app, main.width),
         y: main.y,
@@ -156,8 +152,7 @@ pub fn graph_area(app: &App, full: Rect) -> Rect {
 
 pub fn draw(frame: &mut Frame, app: &App, context: &ViewContext) {
     let (header, main, panel, status) = areas(app, frame.area());
-    let graph_width =
-        graph_columns(app, visible_rows(app, main.height), main.width).max(GRAPH_TITLE_WIDTH);
+    let graph_width = graph_columns(app, main.width).max(GRAPH_TITLE_WIDTH);
     let [refs_area, graph, message_area, date_area] = Layout::horizontal([
         Constraint::Length(ref_column(app, main.width)),
         Constraint::Length(graph_width),
@@ -301,6 +296,24 @@ fn draw_rows(frame: &mut Frame, app: &App, context: &ViewContext, main: Rect, co
             frame.render_widget(Paragraph::new(label.line), label_area);
             draw_logos(frame, context, &label.marks, color_index, label_area);
         }
+        if let GraphWidget::Tiles(lookup) = context.graph {
+            let image_area = Rect {
+                width: graph_columns(app, main.width).min(graph.width),
+                ..graph
+            };
+            for line in 0..height {
+                if let Some((placed, image_row)) = lookup.line(index, line) {
+                    place_row(
+                        frame.buffer_mut(),
+                        image_area,
+                        y + line,
+                        placed.id,
+                        image_row,
+                        placed.cols,
+                    );
+                }
+            }
+        }
         if let GraphWidget::Text = context.graph {
             let text = render_row(&app.rows[index]);
             frame.render_widget(
@@ -346,16 +359,6 @@ fn draw_rows(frame: &mut Frame, app: &App, context: &ViewContext, main: Rect, co
                 cell(date_area, y + 1),
             );
         }
-    }
-    if let GraphWidget::Pixels(protocol) = context.graph {
-        let image_width = graph_columns(app, visible, main.width);
-        frame.render_widget(
-            Image::new(protocol).allow_clipping(true),
-            Rect {
-                width: image_width.min(graph.width),
-                ..graph
-            },
-        );
     }
 }
 
@@ -861,10 +864,14 @@ fn draw_picker(frame: &mut Frame, app: &App, full: Rect, remote_icon: &str) {
         format!("filter: {}▌", picker.filter),
         Style::default().fg(PANEL_TEXT),
     ))];
-    let visible = picker.visible();
     let room = inner.height.saturating_sub(1) as usize;
     let start = picker.cursor.saturating_sub(room.saturating_sub(1));
-    for (position, (entry, matches)) in visible.iter().enumerate().skip(start).take(room) {
+    for (position, (entry, matches)) in picker
+        .window(start, room)
+        .into_iter()
+        .enumerate()
+        .map(|(position, item)| (position + start, item))
+    {
         let base = if position == picker.cursor {
             Style::default().bg(SELECTED).fg(Color::White)
         } else {
@@ -1342,7 +1349,7 @@ mod tests {
     #[test]
     fn graph_column_keeps_a_minimum_share_of_the_width() {
         let app = app();
-        assert_eq!(graph_columns(&app, 10, 100), 18);
-        assert_eq!(graph_columns(&app, 10, 5), 2);
+        assert_eq!(graph_columns(&app, 100), 18);
+        assert_eq!(graph_columns(&app, 5), 2);
     }
 }

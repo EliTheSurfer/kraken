@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::git::{Commit, Head, Refs, ResetMode, ref_badges};
 use crate::graph::{Layout, Row};
-use crate::ui::finder::{Entry, EntryKind, rank};
+use crate::ui::finder::{Entry, EntryKind, Ranked, rank};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Focus {
@@ -18,6 +18,12 @@ pub enum Action {
     Bottom,
     HalfDown,
     HalfUp,
+    PageDown,
+    PageUp,
+    ScrollDown,
+    ScrollUp,
+    WidenGraph,
+    NarrowGraph,
     NextRef,
     PrevRef,
     Head,
@@ -78,6 +84,15 @@ pub enum Effect {
     Fetch,
 }
 
+const SCROLL_MARGIN: usize = 3;
+const MAX_GRAPH_LANES: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reselect {
+    SameCommit,
+    Head,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Pending {
     Bottom,
@@ -90,6 +105,7 @@ pub struct RefPicker {
     pub cursor: usize,
     pub items: Vec<Entry>,
     pub purpose: PickerPurpose,
+    ranked: Vec<Ranked>,
 }
 
 fn ref_entry(reference: &crate::git::Ref) -> Entry {
@@ -128,17 +144,44 @@ fn index_refs(refs: &Refs) -> HashMap<String, Vec<usize>> {
 }
 
 impl RefPicker {
-    pub fn visible(&self) -> Vec<(&Entry, Vec<usize>)> {
-        rank(&self.filter, &self.items)
-            .into_iter()
-            .map(|ranked| (&self.items[ranked.entry], ranked.label_matches))
+    pub fn new(items: Vec<Entry>, purpose: PickerPurpose) -> RefPicker {
+        let ranked = rank("", &items);
+        RefPicker {
+            filter: String::new(),
+            cursor: 0,
+            items,
+            purpose,
+            ranked,
+        }
+    }
+
+    pub fn visible(&self) -> Vec<(&Entry, &[usize])> {
+        self.window(0, self.ranked.len())
+    }
+
+    pub fn matches(&self) -> usize {
+        self.ranked.len()
+    }
+
+    pub fn window(&self, start: usize, count: usize) -> Vec<(&Entry, &[usize])> {
+        self.ranked
+            .iter()
+            .skip(start)
+            .take(count)
+            .map(|ranked| (&self.items[ranked.entry], ranked.label_matches.as_slice()))
             .collect()
     }
 
+    fn set_filter(&mut self, filter: String) {
+        self.ranked = rank(&filter, &self.items);
+        self.filter = filter;
+        self.cursor = 0;
+    }
+
     fn selected(&self) -> Option<Entry> {
-        self.visible()
+        self.ranked
             .get(self.cursor)
-            .map(|(entry, _)| (*entry).clone())
+            .map(|ranked| self.items[ranked.entry].clone())
     }
 }
 
@@ -163,6 +206,8 @@ pub struct App {
     pub lane_cells: u16,
     pub row_lines: u16,
     pub panel_visible: bool,
+    pub graph_lanes: usize,
+    graph_sized_by_hand: bool,
     layout: Layout,
     index_by_hash: HashMap<String, usize>,
     refs_by_hash: HashMap<String, Vec<usize>>,
@@ -193,6 +238,8 @@ impl App {
             lane_cells: 2,
             row_lines: 1,
             panel_visible: true,
+            graph_lanes: 1,
+            graph_sized_by_hand: false,
             layout: Layout::new(),
             index_by_hash: HashMap::new(),
             refs_by_hash,
@@ -202,8 +249,8 @@ impl App {
 
     pub fn add_commits(&mut self, commits: Vec<Commit>, page: usize) -> Effect {
         for commit in commits {
-            self.rows
-                .push(self.layout.push(&commit.hash, &commit.parents));
+            let row = self.layout.push(&commit.hash, &commit.parents);
+            self.rows.push(row);
             self.index_by_hash
                 .insert(commit.hash.clone(), self.commits.len());
             self.commits.push(commit);
@@ -224,7 +271,7 @@ impl App {
             Some(Pending::Hash(hash)) => match self.index_by_hash.get(&hash).copied() {
                 Some(index) => {
                     self.pending = None;
-                    self.select(index, page)
+                    self.select_centered(index, page)
                 }
                 None if self.loading_done => {
                     self.pending = None;
@@ -236,7 +283,7 @@ impl App {
             Some(Pending::Restore(hash)) => match self.index_by_hash.get(&hash).copied() {
                 Some(index) => {
                     self.pending = None;
-                    self.select(index, page)
+                    self.select_centered(index, page)
                 }
                 None if self.loading_done => {
                     self.pending = None;
@@ -319,6 +366,137 @@ impl App {
         self.file_cursor = 0;
     }
 
+    pub fn replace_history(
+        &mut self,
+        commits: Vec<Commit>,
+        reselect: Reselect,
+        page: usize,
+    ) -> Effect {
+        let page = page.max(1);
+        let kept = self
+            .commits
+            .get(self.selected)
+            .map(|commit| commit.hash.clone())
+            .filter(|_| reselect == Reselect::SameCommit);
+        let screen_row = self.selected.saturating_sub(self.offset);
+        let pending = self.pending.take();
+        let file_cursor = self.file_cursor;
+        self.clear_history();
+        self.add_commits(commits, page);
+        self.loading_done = true;
+        let found = kept.and_then(|hash| self.index_by_hash.get(&hash).copied());
+        let effect = match found {
+            Some(index) => {
+                self.selected = index;
+                self.offset = index.saturating_sub(screen_row).min(self.max_offset(page));
+                self.file_cursor = file_cursor;
+                Effect::LoadDetail(self.commits[index].hash.clone())
+            }
+            None => self.focus_head(page),
+        };
+        if pending.is_none() {
+            return effect;
+        }
+        self.pending = pending;
+        self.resolve_pending(page)
+    }
+
+    pub fn fit_graph(&mut self, visible: usize) {
+        if self.graph_sized_by_hand {
+            return;
+        }
+        let end = (self.offset + visible).min(self.rows.len());
+        let widest = self.rows[self.offset.min(end)..end]
+            .iter()
+            .map(|row| row.width)
+            .max()
+            .unwrap_or(1);
+        self.graph_lanes = self.graph_lanes.max(widest);
+    }
+
+    fn resize_graph(&mut self, delta: isize) -> Effect {
+        self.graph_sized_by_hand = true;
+        self.graph_lanes = self
+            .graph_lanes
+            .saturating_add_signed(delta)
+            .clamp(1, MAX_GRAPH_LANES);
+        Effect::None
+    }
+
+    fn max_offset(&self, page: usize) -> usize {
+        self.commits.len().saturating_sub(page.max(1))
+    }
+
+    fn margin(page: usize) -> usize {
+        SCROLL_MARGIN.min(page.saturating_sub(1) / 2)
+    }
+
+    fn keep_in_view(&mut self, page: usize) {
+        let margin = Self::margin(page);
+        if self.selected < self.offset + margin {
+            self.offset = self.selected.saturating_sub(margin);
+        }
+        if self.selected + margin + 1 > self.offset + page {
+            self.offset = self.selected + margin + 1 - page;
+        }
+        self.offset = self.offset.min(self.max_offset(page));
+    }
+
+    fn center_on(&mut self, page: usize) {
+        let margin = Self::margin(page);
+        let visible =
+            self.selected >= self.offset + margin && self.selected + margin < self.offset + page;
+        if visible {
+            return;
+        }
+        self.offset = self
+            .selected
+            .saturating_sub(page / 2)
+            .min(self.max_offset(page));
+    }
+
+    fn scroll_view(&mut self, delta: isize, page: usize) -> Effect {
+        self.shift_view(delta, 0, page)
+    }
+
+    fn move_with_view(&mut self, delta: isize, page: usize) -> Effect {
+        self.shift_view(delta, delta, page)
+    }
+
+    fn shift_view(&mut self, view_delta: isize, selection_delta: isize, page: usize) -> Effect {
+        if self.commits.is_empty() {
+            return Effect::None;
+        }
+        let page = page.max(1);
+        let last = self.commits.len() - 1;
+        let offset = self
+            .offset
+            .saturating_add_signed(view_delta)
+            .min(self.max_offset(page));
+        self.offset = offset;
+        let margin = Self::margin(page);
+        let low = if offset == 0 { 0 } else { offset + margin };
+        let high = if offset + page > last {
+            last
+        } else {
+            (offset + page - 1).saturating_sub(margin)
+        };
+        let wanted = self
+            .selected
+            .saturating_add_signed(selection_delta)
+            .min(last);
+        self.change_selection(wanted.clamp(low.min(high), high))
+    }
+
+    fn change_selection(&mut self, index: usize) -> Effect {
+        if index == self.selected {
+            return Effect::None;
+        }
+        self.selected = index;
+        self.file_cursor = 0;
+        Effect::LoadDetail(self.commits[index].hash.clone())
+    }
+
     pub fn focus_head(&mut self, page: usize) -> Effect {
         match self.head_hash() {
             Some(hash) => self.jump_to(hash, page.max(1)),
@@ -371,6 +549,10 @@ impl App {
                 | Action::Top
                 | Action::HalfDown
                 | Action::HalfUp
+                | Action::PageDown
+                | Action::PageUp
+                | Action::ScrollDown
+                | Action::ScrollUp
                 | Action::NextRef
                 | Action::PrevRef
         ) {
@@ -384,8 +566,14 @@ impl App {
                 self.pending = Some(Pending::Bottom);
                 self.resolve_pending(page)
             }
-            Action::HalfDown => self.select(self.selected + page / 2, page),
-            Action::HalfUp => self.select(self.selected.saturating_sub(page / 2), page),
+            Action::HalfDown => self.move_with_view((page / 2).max(1) as isize, page),
+            Action::HalfUp => self.move_with_view(-((page / 2).max(1) as isize), page),
+            Action::PageDown => self.move_with_view(page.saturating_sub(2).max(1) as isize, page),
+            Action::PageUp => self.move_with_view(-(page.saturating_sub(2).max(1) as isize), page),
+            Action::ScrollDown => self.scroll_view(1, page),
+            Action::ScrollUp => self.scroll_view(-1, page),
+            Action::WidenGraph => self.resize_graph(1),
+            Action::NarrowGraph => self.resize_graph(-1),
             Action::NextRef => match (self.selected + 1..self.commits.len())
                 .find(|&index| !self.refs_at(index).is_empty())
             {
@@ -503,12 +691,7 @@ impl App {
     }
 
     fn open_picker(&mut self, items: Vec<Entry>, purpose: PickerPurpose) {
-        self.picker = Some(RefPicker {
-            filter: String::new(),
-            cursor: 0,
-            items,
-            purpose,
-        });
+        self.picker = Some(RefPicker::new(items, purpose));
     }
 
     fn apply_picker(&mut self, action: Action, page: usize) -> Effect {
@@ -518,15 +701,16 @@ impl App {
         match action {
             Action::Back => self.picker = None,
             Action::PickerChar(character) => {
-                picker.filter.push(character);
-                picker.cursor = 0;
+                let filter = format!("{}{character}", picker.filter);
+                picker.set_filter(filter);
             }
             Action::PickerBackspace => {
-                picker.filter.pop();
-                picker.cursor = 0;
+                let mut filter = picker.filter.clone();
+                filter.pop();
+                picker.set_filter(filter);
             }
             Action::PickerDown => {
-                picker.cursor = (picker.cursor + 1).min(picker.visible().len().saturating_sub(1))
+                picker.cursor = (picker.cursor + 1).min(picker.matches().saturating_sub(1))
             }
             Action::PickerUp => picker.cursor = picker.cursor.saturating_sub(1),
             Action::PickerCheckout => {
@@ -585,19 +769,19 @@ impl App {
             return Effect::None;
         }
         let index = index.min(self.commits.len() - 1);
-        let changed = index != self.selected;
-        self.selected = index;
-        if self.selected < self.offset {
-            self.offset = self.selected;
-        }
-        if self.selected >= self.offset + page {
-            self.offset = self.selected + 1 - page;
-        }
-        if !changed {
+        let effect = self.change_selection(index);
+        self.keep_in_view(page.max(1));
+        effect
+    }
+
+    fn select_centered(&mut self, index: usize, page: usize) -> Effect {
+        if self.commits.is_empty() {
             return Effect::None;
         }
-        self.file_cursor = 0;
-        Effect::LoadDetail(self.commits[index].hash.clone())
+        let index = index.min(self.commits.len() - 1);
+        let effect = self.change_selection(index);
+        self.center_on(page.max(1));
+        effect
     }
 }
 
@@ -666,12 +850,12 @@ mod tests {
     }
 
     #[test]
-    fn offset_follows_the_selection_past_the_page() {
+    fn offset_follows_the_selection_keeping_a_margin_below_it() {
         let mut app = app_with(30, vec![], "main");
         for _ in 0..12 {
             app.apply(Action::Down, 10);
         }
-        assert_eq!((app.selected, app.offset), (12, 3));
+        assert_eq!((app.selected, app.offset), (12, 6));
         app.apply(Action::Top, 10);
         assert_eq!((app.selected, app.offset), (0, 0));
     }
@@ -992,14 +1176,130 @@ mod tests {
     }
 
     #[test]
-    fn after_a_checkout_the_selection_follows_the_new_head() {
-        let mut app = app_with(20, vec![reference("main", "c0")], "main");
+    fn after_a_checkout_the_selection_follows_the_new_head_centered() {
+        let mut app = app_with(40, vec![reference("main", "c0")], "main");
         app.set_refs(Refs {
-            refs: vec![reference("feature", "c15")],
+            refs: vec![reference("feature", "c25")],
             head: Head::Branch("feature".to_string()),
         });
-        assert_eq!(app.focus_head(10), Effect::LoadDetail("c15".to_string()));
-        assert_eq!((app.selected, app.offset), (15, 6));
+        assert_eq!(app.focus_head(10), Effect::LoadDetail("c25".to_string()));
+        assert_eq!((app.selected, app.offset), (25, 20));
+    }
+
+    #[test]
+    fn a_jump_to_a_visible_commit_keeps_the_view_still() {
+        let mut app = app_with(40, vec![reference("main", "c4")], "main");
+        app.apply(Action::Head, 10);
+        assert_eq!((app.selected, app.offset), (4, 0));
+    }
+
+    #[test]
+    fn the_view_stops_at_the_last_commit_despite_the_margin() {
+        let mut app = app_with(12, vec![], "main");
+        app.apply(Action::Bottom, 10);
+        app.finish_loading();
+        app.resolve_pending(10);
+        assert_eq!((app.selected, app.offset), (11, 2));
+    }
+
+    #[test]
+    fn half_page_moves_the_view_and_the_selection_together() {
+        let mut app = app_with(60, vec![], "main");
+        for _ in 0..4 {
+            app.apply(Action::Down, 10);
+        }
+        app.apply(Action::HalfDown, 10);
+        assert_eq!((app.selected, app.offset), (9, 5));
+        app.apply(Action::HalfUp, 10);
+        assert_eq!((app.selected, app.offset), (4, 0));
+    }
+
+    #[test]
+    fn page_down_moves_the_view_a_page_minus_two_and_keeps_the_margin() {
+        let mut app = app_with(60, vec![], "main");
+        app.apply(Action::PageDown, 10);
+        assert_eq!((app.selected, app.offset), (11, 8));
+    }
+
+    #[test]
+    fn scrolling_the_view_drags_the_selection_only_when_it_leaves_the_margin() {
+        let mut app = app_with(60, vec![], "main");
+        for _ in 0..5 {
+            app.apply(Action::Down, 10);
+        }
+        app.apply(Action::ScrollDown, 10);
+        assert_eq!((app.selected, app.offset), (5, 1));
+        for _ in 0..4 {
+            app.apply(Action::ScrollDown, 10);
+        }
+        assert_eq!((app.selected, app.offset), (8, 5));
+        assert_eq!(app.apply(Action::ScrollUp, 10), Effect::None);
+        assert_eq!((app.selected, app.offset), (8, 4));
+    }
+
+    #[test]
+    fn replacing_the_history_keeps_the_commit_at_the_same_screen_row() {
+        let mut app = app_with(30, vec![reference("main", "c0")], "main");
+        for _ in 0..12 {
+            app.apply(Action::Down, 10);
+        }
+        let mut commits = vec![commit("new", &["c0"])];
+        commits.extend((0..30).map(|index| commit(&format!("c{index}"), &[])));
+        assert_eq!(
+            app.replace_history(commits, Reselect::SameCommit, 10),
+            Effect::LoadDetail("c12".to_string())
+        );
+        assert_eq!((app.selected, app.offset, app.loading_done), (13, 7, true));
+    }
+
+    #[test]
+    fn replacing_the_history_after_a_rewrite_selects_head() {
+        let mut app = app_with(30, vec![reference("main", "c3")], "main");
+        app.apply(Action::Down, 10);
+        let commits = (0..30)
+            .map(|index| commit(&format!("c{index}"), &[]))
+            .collect();
+        app.replace_history(commits, Reselect::Head, 10);
+        assert_eq!(app.selected, 3);
+    }
+
+    #[test]
+    fn the_graph_widens_to_the_rows_on_screen_and_never_shrinks_back() {
+        let mut app = App::new(Refs {
+            refs: Vec::new(),
+            head: Head::Branch("main".to_string()),
+        });
+        let mut commits = vec![
+            commit("m", &["a", "b", "c"]),
+            commit("a", &["z"]),
+            commit("b", &["z"]),
+            commit("c", &["z"]),
+            commit("z", &[]),
+        ];
+        commits.extend((0..30).map(|index| commit(&format!("y{index}"), &[])));
+        app.add_commits(commits, 10);
+        app.offset = 10;
+        app.fit_graph(10);
+        assert_eq!(app.graph_lanes, 1);
+        app.offset = 0;
+        app.fit_graph(10);
+        app.offset = 10;
+        app.fit_graph(10);
+        assert_eq!(app.graph_lanes, 3);
+    }
+
+    #[test]
+    fn angle_brackets_size_the_graph_by_hand_and_stop_the_automatic_fit() {
+        let mut app = app_with(5, vec![], "main");
+        app.apply(Action::WidenGraph, 10);
+        app.apply(Action::WidenGraph, 10);
+        app.apply(Action::NarrowGraph, 10);
+        app.fit_graph(10);
+        assert_eq!(app.graph_lanes, 2);
+        for _ in 0..5 {
+            app.apply(Action::NarrowGraph, 10);
+        }
+        assert_eq!(app.graph_lanes, 1);
     }
 
     #[test]

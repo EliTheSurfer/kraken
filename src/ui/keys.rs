@@ -24,13 +24,17 @@ pub fn action_for(key: KeyEvent, mode: InputMode) -> Option<Action> {
     match key.code {
         KeyCode::Char('d') if control => Some(Action::HalfDown),
         KeyCode::Char('u') if control => Some(Action::HalfUp),
+        KeyCode::Char('f') if control => Some(Action::PageDown),
+        KeyCode::Char('b') if control => Some(Action::PageUp),
+        KeyCode::Char('e') if control => Some(Action::ScrollDown),
+        KeyCode::Char('y') if control => Some(Action::ScrollUp),
         KeyCode::Char('c') if control => Some(Action::Quit),
         KeyCode::Char('j') | KeyCode::Down => Some(Action::Down),
         KeyCode::Char('k') | KeyCode::Up => Some(Action::Up),
         KeyCode::Char('g') | KeyCode::Home => Some(Action::Top),
         KeyCode::Char('G') | KeyCode::End => Some(Action::Bottom),
-        KeyCode::PageDown => Some(Action::HalfDown),
-        KeyCode::PageUp => Some(Action::HalfUp),
+        KeyCode::PageDown => Some(Action::PageDown),
+        KeyCode::PageUp => Some(Action::PageUp),
         KeyCode::Char(']') => Some(Action::NextRef),
         KeyCode::Char('[') => Some(Action::PrevRef),
         KeyCode::Char('h') => Some(Action::Head),
@@ -46,6 +50,8 @@ pub fn action_for(key: KeyEvent, mode: InputMode) -> Option<Action> {
         KeyCode::Char('f') => Some(Action::Fetch),
         KeyCode::Enter => Some(Action::Open),
         KeyCode::Esc | KeyCode::Backspace => Some(Action::Back),
+        KeyCode::Char('>') => Some(Action::WidenGraph),
+        KeyCode::Char('<') => Some(Action::NarrowGraph),
         KeyCode::Char('q') => Some(Action::Quit),
         _ => None,
     }
@@ -125,6 +131,31 @@ mod tests {
         assert_eq!(
             action_for(key(KeyCode::Char('q')), InputMode::Normal),
             Some(Action::Quit)
+        );
+    }
+
+    #[test]
+    fn vim_paging_and_view_scrolling_keys() {
+        let control = |character| KeyEvent::new(KeyCode::Char(character), KeyModifiers::CONTROL);
+        assert_eq!(
+            action_for(control('f'), InputMode::Normal),
+            Some(Action::PageDown)
+        );
+        assert_eq!(
+            action_for(control('b'), InputMode::Normal),
+            Some(Action::PageUp)
+        );
+        assert_eq!(
+            action_for(control('e'), InputMode::Normal),
+            Some(Action::ScrollDown)
+        );
+        assert_eq!(
+            action_for(control('y'), InputMode::Normal),
+            Some(Action::ScrollUp)
+        );
+        assert_eq!(
+            action_for(key(KeyCode::PageDown), InputMode::Normal),
+            Some(Action::PageDown)
         );
     }
 

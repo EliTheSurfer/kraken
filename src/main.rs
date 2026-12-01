@@ -1,11 +1,12 @@
-use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::Result;
-use image::{DynamicImage, RgbaImage};
+use image::DynamicImage;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
     self, Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
@@ -17,9 +18,9 @@ use ratatui_image::Resize;
 use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
 
+use kraken::avatars::AvatarStore;
 use kraken::avatars::cache::Cache;
 use kraken::avatars::resolve::Forge;
-use kraken::avatars::{AvatarStore, author_color};
 use kraken::detail_loader::DetailLoader;
 use kraken::git::{
     CheckoutPlan, Commit, CommitStream, Head, RebaseOutcome, RefKind, Repo, abort_rebase,
@@ -28,10 +29,11 @@ use kraken::git::{
 };
 use kraken::render::icons::{Logo, draw_logo};
 use kraken::render::palette::PALETTE;
-use kraken::render::pixels::{Geometry, NodeLook, draw_window, visible_lanes};
+use kraken::render::pixels::Geometry;
+use kraken::render::tiles::{Avatars, Expanded, GraphImages, History};
 use kraken::sync::{SyncCommand, SyncEvent, SyncWorker};
 use kraken::ui::keys::{InputMode, action_for};
-use kraken::ui::state::{App, Confirmation, Effect, PendingAction};
+use kraken::ui::state::{App, Confirmation, Effect, PendingAction, Reselect};
 use kraken::ui::view::{
     GraphWidget, LABEL_INK, LOGO_CELLS, RefLogos, ViewContext, draw, graph_area, panel_fits,
     visible_rows,
@@ -41,6 +43,10 @@ const BATCH_SIZE: usize = 500;
 const SYNC_POLL: Duration = Duration::from_secs(2);
 const FETCH_INTERVAL: Duration = Duration::from_secs(60);
 const TALL_ROW_LINES: u16 = 2;
+const BUSY_POLL: Duration = Duration::from_millis(16);
+const IDLE_POLL: Duration = Duration::from_millis(100);
+const BEGIN_SYNC: &str = "\x1b[?2026h";
+const END_SYNC: &str = "\x1b[?2026l";
 const GITHUB_ICON: &str = "\u{f09b}";
 const GITLAB_ICON: &str = "\u{f296}";
 const GIT_ICON: &str = "\u{f1d3}";
@@ -97,10 +103,7 @@ fn run(repo: Repo, options: Options) -> Result<()> {
     } else {
         Picker::from_query_stdio().ok()
     };
-    let picker = picker.filter(|picker| picker.protocol_type() != ProtocolType::Halfblocks);
-    let ref_logos = picker
-        .as_ref()
-        .and_then(|picker| ref_logos(picker, remote_logo(&remote_url)));
+    let picker = picker.filter(|picker| picker.protocol_type() == ProtocolType::Kitty);
     let repo_name = repo
         .root
         .file_name()
@@ -127,7 +130,7 @@ fn run(repo: Repo, options: Options) -> Result<()> {
         picker,
         avatars,
         &remote_icon,
-        ref_logos.as_ref(),
+        remote_logo(&remote_url),
         &repo_name,
     );
     close_terminal();
@@ -233,12 +236,23 @@ fn spawn_loader(repo: &Repo) -> Result<Receiver<Loaded>> {
     Ok(receiver)
 }
 
-#[derive(PartialEq)]
-struct GraphKey {
-    offset: usize,
-    lines: Vec<u16>,
-    lanes: usize,
-    avatars: usize,
+struct Reload {
+    receiver: Receiver<Loaded>,
+    commits: Vec<Commit>,
+    reselect: Reselect,
+}
+
+struct Screen<'a> {
+    picker: Option<Picker>,
+    images: Option<GraphImages>,
+    ref_logos: Option<RefLogos>,
+    remote_logo: Logo,
+    remote_icon: &'a str,
+    repo_name: &'a str,
+}
+
+fn page_for(height: u16, row_lines: u16) -> usize {
+    (height.saturating_sub(3) / row_lines.max(1)) as usize
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -250,7 +264,7 @@ fn event_loop(
     picker: Option<Picker>,
     mut avatars: Option<AvatarStore>,
     remote_icon: &str,
-    ref_logos: Option<&RefLogos>,
+    remote_logo: Logo,
     repo_name: &str,
 ) -> Result<()> {
     let mut app = App::new(refs);
@@ -267,15 +281,27 @@ fn event_loop(
         app.lane_cells = geometry.lane_cells as u16;
         app.row_lines = TALL_ROW_LINES;
     }
+    let mut screen = Screen {
+        images: geometry.map(|geometry| GraphImages::new(geometry, TALL_ROW_LINES, image_seed())),
+        ref_logos: picker
+            .as_ref()
+            .and_then(|picker| ref_logos(picker, remote_logo)),
+        picker,
+        remote_logo,
+        remote_icon,
+        repo_name,
+    };
     let mut details = DetailLoader::start(repo.root.clone());
-    let mut avatar_images: HashMap<String, RgbaImage> = HashMap::new();
-    let mut graph: Option<(GraphKey, Protocol)> = None;
+    let mut avatar_images = Avatars::new();
+    let mut reload: Option<Reload> = None;
+    let mut dirty = true;
 
-    loop {
+    let outcome = loop {
         let size = terminal.size()?;
-        let page = (size.height.saturating_sub(3) / app.row_lines) as usize;
+        let page = page_for(size.height, app.row_lines);
         app.panel_visible = panel_fits(size.width);
         for event in sync.events.try_iter() {
+            dirty = true;
             match event {
                 SyncEvent::Fetching => app.sync_note = "fetching…".to_string(),
                 SyncEvent::Fetched { error: None } => {
@@ -284,13 +310,19 @@ fn event_loop(
                 SyncEvent::Fetched { error: Some(error) } => {
                     app.sync_note = format!("fetch failed: {error}")
                 }
-                SyncEvent::Changed => {
+                SyncEvent::Changed if !app.loading_done => {
                     loaded = refresh(&repo, &mut app, page)?;
-                    graph = None;
+                    if let Some(images) = screen.images.as_mut() {
+                        images.forget_history();
+                    }
+                }
+                SyncEvent::Changed => {
+                    reload = Some(start_reload(&repo, &mut app, Reselect::SameCommit)?);
                 }
             }
         }
         for message in loaded.try_iter() {
+            dirty = true;
             match message {
                 Loaded::Batch(batch) => {
                     app.add_commits(batch, page);
@@ -305,6 +337,18 @@ fn event_loop(
                 }
             }
         }
+        if let Some(finished) = poll_reload(&mut reload, &mut app) {
+            dirty = true;
+            if let Some(commits) = finished {
+                let reselect = reload
+                    .take()
+                    .map_or(Reselect::SameCommit, |reload| reload.reselect);
+                app.replace_history(commits, reselect, page);
+                if let Some(images) = screen.images.as_mut() {
+                    images.forget_history();
+                }
+            }
+        }
         let wanted = app
             .commits
             .get(app.selected)
@@ -313,140 +357,260 @@ fn event_loop(
             details.want(hash);
         }
         for (hash, error) in details.poll() {
+            dirty = true;
             if Some(&hash) == wanted.as_ref() {
                 app.status = error;
             }
         }
-        let selected_detail = wanted.as_ref().and_then(|hash| details.get(hash));
-        app.file_count = selected_detail.map_or(0, |detail| detail.files.len());
+        let file_count = wanted
+            .as_ref()
+            .and_then(|hash| details.get(hash))
+            .map_or(0, |detail| detail.files.len());
+        if file_count != app.file_count {
+            app.file_count = file_count;
+            dirty = true;
+        }
         if let Some(store) = avatars.as_mut() {
             for (email, image) in store.poll() {
-                avatar_images.insert(email, image);
-            }
-            for commit in app.commits.iter().skip(app.offset).take(page) {
-                store.request(&commit.author.email, &commit.author.name, &commit.hash);
+                avatar_images.insert(email, Arc::new(image));
+                dirty = true;
             }
         }
-
-        let area = terminal.size()?;
-        let full = ratatui::layout::Rect::new(0, 0, area.width, area.height);
-        if let (Some(picker), Some(geometry)) = (&picker, geometry) {
-            let target = graph_area(&app, full);
-            let end = (app.offset + visible_rows(&app, target.height)).min(app.rows.len());
-            let window = &app.rows[app.offset.min(end)..end];
-            let lines: Vec<u16> = (app.offset..end)
-                .map(|index| app.row_height(index))
-                .collect();
-            let key = GraphKey {
-                offset: app.offset,
-                lines: lines.clone(),
-                lanes: visible_lanes(window, (target.width / app.lane_cells) as usize),
-                avatars: avatar_images.len(),
-            };
-            if graph.as_ref().is_none_or(|(current, _)| *current != key) && !window.is_empty() {
-                let nodes: Vec<NodeLook> = app.commits[app.offset..end]
-                    .iter()
-                    .map(|commit| NodeLook {
-                        avatar: avatar_images.get(&commit.author.email.trim().to_lowercase()),
-                        author_color: author_color(&commit.author.email),
-                    })
-                    .collect();
-                let line_height = geometry.cell_h / app.row_lines as f32;
-                let heights: Vec<f32> = lines
-                    .iter()
-                    .map(|count| *count as f32 * line_height)
-                    .collect();
-                let image = draw_window(window, &nodes, key.lanes, geometry, &heights);
-                let size = Size::new((key.lanes * geometry.lane_cells) as u16, lines.iter().sum());
-                let protocol = picker.new_protocol(
-                    DynamicImage::ImageRgba8(image),
-                    size,
-                    Resize::Fit(None),
-                )?;
-                graph = Some((key, protocol));
-            }
+        if let Some(images) = screen.images.as_mut() {
+            dirty |= images.poll();
         }
 
-        let selected_hash = app
-            .commits
-            .get(app.selected)
-            .map(|commit| commit.hash.clone());
-        terminal.draw(|frame| {
-            let graph_widget = match &graph {
-                Some((_, protocol)) => GraphWidget::Pixels(protocol),
-                None => GraphWidget::Text,
-            };
-            let context = ViewContext {
-                graph: graph_widget,
-                detail: selected_hash.as_ref().and_then(|hash| details.get(hash)),
-                remote_icon,
-                ref_logos,
-                repo_name,
-            };
-            draw(frame, &app, &context);
-        })?;
-
-        if !event::poll(Duration::from_millis(50))? {
-            continue;
-        }
-        let Event::Key(key) = event::read()? else {
-            continue;
-        };
-        if key.kind != KeyEventKind::Press {
-            continue;
-        }
-        let mode = if app.confirm.is_some() {
-            InputMode::Confirm
-        } else if app.picker.is_some() {
-            InputMode::Picker
-        } else {
-            InputMode::Normal
-        };
-        let Some(action) = action_for(key, mode) else {
-            continue;
-        };
-        match app.apply(action, page) {
-            Effect::Quit => return Ok(()),
-            Effect::Review { hash } => {
-                if let Err(message) = review_in_tuicr(terminal, &repo.root, &hash) {
-                    app.status = message;
+        if dirty {
+            app.fit_graph(page);
+            if let Some(store) = avatars.as_mut() {
+                for commit in app.commits.iter().skip(app.offset).take(page) {
+                    store.request(&commit.author.email, &commit.author.name, &commit.hash);
                 }
-                graph = None;
             }
-            Effect::Checkout { name } => {
-                checkout(&repo, &mut app, &name, false, page);
-                let _ = sync.commands.send(SyncCommand::Rebaseline);
+            render(terminal, &app, &mut screen, &details, &avatar_images)?;
+            dirty = false;
+        }
+
+        let busy = !app.loading_done
+            || reload.is_some()
+            || details.in_flight() > 0
+            || screen.images.as_ref().is_some_and(GraphImages::busy);
+        let timeout = if busy { BUSY_POLL } else { IDLE_POLL };
+        if !event::poll(timeout)? {
+            continue;
+        }
+        let mut quit = false;
+        loop {
+            let event = event::read()?;
+            dirty = true;
+            if let Event::Key(key) = event
+                && key.kind == KeyEventKind::Press
+            {
+                let page = page_for(terminal.size()?.height, app.row_lines);
+                let step = handle_key(terminal, &repo, &mut app, &mut screen, &sync, key, page)?;
+                match step {
+                    Step::Quit => {
+                        quit = true;
+                        break;
+                    }
+                    Step::Reload(reselect) => {
+                        reload = Some(start_reload(&repo, &mut app, reselect)?);
+                    }
+                    Step::Continue => {}
+                }
             }
-            Effect::Confirmed(PendingAction::Checkout(name)) => {
-                checkout(&repo, &mut app, &name, true, page);
-                let _ = sync.commands.send(SyncCommand::Rebaseline);
+            if !event::poll(Duration::ZERO)? {
+                break;
             }
-            Effect::Fetch => {
-                app.sync_note = "fetching…".to_string();
-                let _ = sync.commands.send(SyncCommand::FetchNow);
+        }
+        if quit {
+            break Ok(());
+        }
+    };
+    if let Some(images) = screen.images.as_mut() {
+        let cleanup = images.delete_everything();
+        let _ = terminal.backend_mut().write_all(cleanup.as_bytes());
+        let _ = terminal.backend_mut().flush();
+    }
+    outcome
+}
+
+fn image_seed() -> u32 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.subsec_nanos());
+    nanos ^ std::process::id().rotate_left(13)
+}
+
+fn render(
+    terminal: &mut DefaultTerminal,
+    app: &App,
+    screen: &mut Screen,
+    details: &DetailLoader,
+    avatar_images: &Avatars,
+) -> Result<()> {
+    let area = terminal.size()?;
+    let full = ratatui::layout::Rect::new(0, 0, area.width, area.height);
+    let mut lookup = None;
+    let mut writes = String::from(BEGIN_SYNC);
+    if let Some(images) = screen.images.as_mut() {
+        let target = graph_area(app, full);
+        let end = (app.offset + visible_rows(app, target.height)).min(app.rows.len());
+        let lane_cap = (target.width / app.lane_cells.max(1)) as usize;
+        let expanded = (app.selected >= app.offset && app.selected < end).then(|| Expanded {
+            index: app.selected,
+            extra_lines: app.row_height(app.selected).saturating_sub(app.row_lines),
+        });
+        images.prepare(
+            &History {
+                rows: &app.rows,
+                commits: &app.commits,
+                avatars: avatar_images,
+            },
+            app.offset..end,
+            lane_cap,
+            expanded,
+        );
+        writes.push_str(&images.take_writes());
+        lookup = Some(images.lookup());
+    }
+    terminal.backend_mut().write_all(writes.as_bytes())?;
+    let selected_hash = app
+        .commits
+        .get(app.selected)
+        .map(|commit| commit.hash.clone());
+    terminal.draw(|frame| {
+        let graph = match &lookup {
+            Some(lookup) => GraphWidget::Tiles(lookup),
+            None => GraphWidget::Text,
+        };
+        let context = ViewContext {
+            graph,
+            detail: selected_hash.as_ref().and_then(|hash| details.get(hash)),
+            remote_icon: screen.remote_icon,
+            ref_logos: screen.ref_logos.as_ref(),
+            repo_name: screen.repo_name,
+        };
+        draw(frame, app, &context);
+    })?;
+    let mut closing = screen
+        .images
+        .as_mut()
+        .map(GraphImages::take_deletes)
+        .unwrap_or_default();
+    closing.push_str(END_SYNC);
+    terminal.backend_mut().write_all(closing.as_bytes())?;
+    terminal.backend_mut().flush()?;
+    Ok(())
+}
+
+enum Step {
+    Continue,
+    Quit,
+    Reload(Reselect),
+}
+
+fn handle_key(
+    terminal: &mut DefaultTerminal,
+    repo: &Repo,
+    app: &mut App,
+    screen: &mut Screen,
+    sync: &SyncWorker,
+    key: ratatui::crossterm::event::KeyEvent,
+    page: usize,
+) -> Result<Step> {
+    let mode = if app.confirm.is_some() {
+        InputMode::Confirm
+    } else if app.picker.is_some() {
+        InputMode::Picker
+    } else {
+        InputMode::Normal
+    };
+    let Some(action) = action_for(key, mode) else {
+        return Ok(Step::Continue);
+    };
+    match app.apply(action, page) {
+        Effect::Quit => return Ok(Step::Quit),
+        Effect::Review { hash } => {
+            if let Err(message) = review_in_tuicr(terminal, &repo.root, &hash) {
+                app.status = message;
             }
-            Effect::Request(action) => ask_confirmation(&repo, &mut app, action),
-            Effect::Confirmed(action) => {
-                app.status = match rewrite_history(&repo, &mut app, &action) {
-                    Ok(message) => message,
-                    Err(error) => first_line(&format!("{error:#}")),
-                };
-                loaded = reload(&repo, &mut app, page)?;
-                let _ = sync.commands.send(SyncCommand::Rebaseline);
-                graph = None;
+            screen.reset_images();
+        }
+        Effect::Checkout { name } => {
+            checkout(repo, app, &name, false, page);
+            let _ = sync.commands.send(SyncCommand::Rebaseline);
+        }
+        Effect::Confirmed(PendingAction::Checkout(name)) => {
+            checkout(repo, app, &name, true, page);
+            let _ = sync.commands.send(SyncCommand::Rebaseline);
+        }
+        Effect::Fetch => {
+            app.sync_note = "fetching…".to_string();
+            let _ = sync.commands.send(SyncCommand::FetchNow);
+        }
+        Effect::Request(action) => ask_confirmation(repo, app, action),
+        Effect::Confirmed(action) => {
+            app.status = match rewrite_history(repo, app, &action) {
+                Ok(message) => message,
+                Err(error) => first_line(&format!("{error:#}")),
+            };
+            let _ = sync.commands.send(SyncCommand::Rebaseline);
+            return Ok(Step::Reload(Reselect::Head));
+        }
+        Effect::AbortRebase => {
+            app.status = match abort_rebase(repo) {
+                Ok(()) => "rebase aborted".to_string(),
+                Err(error) => first_line(&format!("{error:#}")),
+            };
+            let _ = sync.commands.send(SyncCommand::Rebaseline);
+            return Ok(Step::Reload(Reselect::Head));
+        }
+        _ => {}
+    }
+    Ok(Step::Continue)
+}
+
+impl Screen<'_> {
+    fn reset_images(&mut self) {
+        if let Some(images) = self.images.as_mut() {
+            images.forget_history();
+        }
+        self.ref_logos = self
+            .picker
+            .as_ref()
+            .and_then(|picker| ref_logos(picker, self.remote_logo));
+    }
+}
+
+fn start_reload(repo: &Repo, app: &mut App, reselect: Reselect) -> Result<Reload> {
+    app.rebasing = rebase_in_progress(repo);
+    if let Ok(refs) = read_refs(repo) {
+        app.set_refs(refs);
+    }
+    Ok(Reload {
+        receiver: spawn_loader(repo)?,
+        commits: Vec::new(),
+        reselect,
+    })
+}
+
+fn poll_reload(reload: &mut Option<Reload>, app: &mut App) -> Option<Option<Vec<Commit>>> {
+    let pending = reload.as_mut()?;
+    let mut progressed = false;
+    for message in pending.receiver.try_iter() {
+        progressed = true;
+        match message {
+            Loaded::Batch(batch) => pending.commits.extend(batch),
+            Loaded::Done => return Some(Some(std::mem::take(&mut pending.commits))),
+            Loaded::Failed(error) => {
+                app.status = error;
+                *reload = None;
+                return Some(None);
             }
-            Effect::AbortRebase => {
-                app.status = match abort_rebase(&repo) {
-                    Ok(()) => "rebase aborted".to_string(),
-                    Err(error) => first_line(&format!("{error:#}")),
-                };
-                loaded = reload(&repo, &mut app, page)?;
-                let _ = sync.commands.send(SyncCommand::Rebaseline);
-                graph = None;
-            }
-            _ => {}
         }
     }
+    progressed.then_some(None)
 }
 
 fn current_branch_label(app: &App) -> String {
@@ -519,17 +683,6 @@ fn refresh(repo: &Repo, app: &mut App, page: usize) -> Result<Receiver<Loaded>> 
         Some(hash) => app.restore_selection(hash, page),
         None => app.focus_head(page),
     };
-    Ok(loaded)
-}
-
-fn reload(repo: &Repo, app: &mut App, page: usize) -> Result<Receiver<Loaded>> {
-    app.rebasing = rebase_in_progress(repo);
-    if let Ok(refs) = read_refs(repo) {
-        app.set_refs(refs);
-    }
-    app.clear_history();
-    let loaded = spawn_loader(repo)?;
-    app.focus_head(page);
     Ok(loaded)
 }
 
