@@ -114,30 +114,6 @@ pub fn draw_window(
     to_image(&pixmap)
 }
 
-pub fn lanes_leaving(row: &Row) -> Vec<(usize, usize)> {
-    let through = row.pass_through.iter().map(|line| (line.lane, line.color));
-    let node = row.continues.then_some((row.lane, row.color));
-    let outgoing = row.outgoing.iter().map(|line| (line.to_lane, line.color));
-    through.chain(node).chain(outgoing).collect()
-}
-
-pub fn draw_continuation(row: &Row, lanes: usize, geometry: Geometry, height: f32) -> RgbaImage {
-    let width = (lanes as f32 * geometry.lane_cells as f32 * geometry.cell_w)
-        .round()
-        .max(1.0) as u32;
-    let mut pixmap =
-        Pixmap::new(width, height.round().max(1.0) as u32).expect("continuation pixmap");
-    for (lane, color) in lanes_leaving(row) {
-        stroke(
-            &mut pixmap,
-            vertical(geometry.lane_x(lane), 0.0, height),
-            color,
-            geometry,
-        );
-    }
-    to_image(&pixmap)
-}
-
 fn paint(color: usize) -> Paint<'static> {
     let (red, green, blue) = rgb(color);
     let mut paint = Paint::default();
@@ -403,19 +379,6 @@ mod tests {
         assert_eq!(pixel(&image, GEOMETRY.lane_x(0), 120.0 + 20.0)[3], 255);
         assert_eq!(pixel(&image, GEOMETRY.lane_x(1), 40.0 + 2.0)[3], 0);
         assert_eq!(pixel(&image, GEOMETRY.lane_x(1), 40.0 + 75.0)[3], 255);
-    }
-
-    #[test]
-    fn continuation_carries_every_lane_that_leaves_the_row() {
-        let history = rows(&[("M", &["B", "F"]), ("F", &["A"]), ("B", &["A"]), ("A", &[])]);
-        assert_eq!(
-            lanes_leaving(&history[0]),
-            vec![(0, history[0].color), (1, history[0].outgoing[0].color)]
-        );
-        let image = draw_continuation(&history[0], 2, GEOMETRY, 20.0);
-        assert_eq!((image.width(), image.height()), (72, 20));
-        assert_eq!(pixel(&image, GEOMETRY.lane_x(1), 10.0)[3], 255);
-        assert_eq!(pixel(&image, 36.0, 10.0)[3], 0);
     }
 
     #[test]

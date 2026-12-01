@@ -10,7 +10,7 @@ use crate::avatars::author_color;
 use crate::git::Commit;
 use crate::graph::Row;
 use crate::render::kitty::{self, IdAllocator, ImageId};
-use crate::render::pixels::{Geometry, NodeLook, draw_continuation, draw_window};
+use crate::render::pixels::{Geometry, NodeLook, draw_window};
 
 pub const TILE_COMMITS: usize = 32;
 const KEPT_TILES: usize = 12;
@@ -26,17 +26,13 @@ pub struct Placed {
 #[derive(Default)]
 pub struct TileLookup {
     pub tiles: HashMap<usize, Placed>,
-    pub continuation: Option<(usize, Placed)>,
     pub row_lines: u16,
 }
 
 impl TileLookup {
     pub fn line(&self, commit: usize, line: u16) -> Option<(Placed, u16)> {
         if line >= self.row_lines {
-            return self
-                .continuation
-                .filter(|(index, _)| *index == commit)
-                .map(|(_, placed)| (placed, line - self.row_lines));
+            return None;
         }
         let placed = self.tiles.get(&(commit / TILE_COMMITS)).copied()?;
         let row = (commit % TILE_COMMITS) as u16 * self.row_lines + line;
@@ -114,17 +110,11 @@ impl Worker {
     }
 }
 
-pub struct Expanded {
-    pub index: usize,
-    pub extra_lines: u16,
-}
-
 pub struct GraphImages {
     geometry: Geometry,
     row_lines: u16,
     ids: IdAllocator,
     tiles: HashMap<usize, Tile>,
-    continuation: Option<(usize, u16, usize, Placed)>,
     in_flight: HashSet<usize>,
     writes: String,
     deletes: Vec<ImageId>,
@@ -145,7 +135,6 @@ impl GraphImages {
             row_lines: row_lines.max(1),
             ids: IdAllocator::starting_at(seed),
             tiles: HashMap::new(),
-            continuation: None,
             in_flight: HashSet::new(),
             writes: String::new(),
             deletes: Vec::new(),
@@ -154,18 +143,11 @@ impl GraphImages {
         }
     }
 
-    pub fn lane_cells(&self) -> usize {
-        self.geometry.lane_cells
-    }
-
     pub fn forget_history(&mut self) {
         self.generation += 1;
         self.in_flight.clear();
         let old: Vec<ImageId> = self.tiles.drain().map(|(_, tile)| tile.placed.id).collect();
         self.deletes.extend(old);
-        if let Some((_, _, _, placed)) = self.continuation.take() {
-            self.deletes.push(placed.id);
-        }
     }
 
     pub fn lookup(&self) -> TileLookup {
@@ -175,9 +157,6 @@ impl GraphImages {
                 .iter()
                 .map(|(index, tile)| (*index, tile.placed))
                 .collect(),
-            continuation: self
-                .continuation
-                .map(|(index, _, _, placed)| (index, placed)),
             row_lines: self.row_lines,
         }
     }
@@ -195,13 +174,7 @@ impl GraphImages {
         self.take_deletes()
     }
 
-    pub fn prepare(
-        &mut self,
-        history: &History,
-        visible: Range<usize>,
-        lane_cap: usize,
-        expanded: Option<Expanded>,
-    ) {
+    pub fn prepare(&mut self, history: &History, visible: Range<usize>, lane_cap: usize) {
         if history.rows.is_empty() || visible.is_empty() {
             return;
         }
@@ -215,10 +188,6 @@ impl GraphImages {
             let lanes = Self::lanes_for(history, index, lane_cap);
             self.prefetch(history, index, lanes);
         }
-        let continuation_lanes = expanded.as_ref().map_or(1, |expanded| {
-            Self::lanes_for(history, expanded.index / TILE_COMMITS, lane_cap)
-        });
-        self.prepare_continuation(history, expanded, continuation_lanes);
         self.evict(first, last);
     }
 
@@ -367,54 +336,6 @@ impl GraphImages {
         }
     }
 
-    fn prepare_continuation(
-        &mut self,
-        history: &History,
-        expanded: Option<Expanded>,
-        lanes: usize,
-    ) {
-        let wanted = expanded.filter(|expanded| expanded.extra_lines > 0);
-        let current = self
-            .continuation
-            .map(|(index, extra, lanes, _)| (index, extra, lanes));
-        let key = wanted
-            .as_ref()
-            .map(|expanded| (expanded.index, expanded.extra_lines, lanes));
-        if current == key {
-            return;
-        }
-        if let Some((_, _, _, placed)) = self.continuation.take() {
-            self.deletes.push(placed.id);
-        }
-        let Some(expanded) = wanted else {
-            return;
-        };
-        let Some(row) = history.rows.get(expanded.index) else {
-            return;
-        };
-        let line_height = self.geometry.cell_h / self.row_lines as f32;
-        let image = draw_continuation(
-            row,
-            lanes,
-            self.geometry,
-            expanded.extra_lines as f32 * line_height,
-        );
-        let id = self.ids.next_id();
-        let cols = (lanes * self.geometry.lane_cells) as u16;
-        self.writes.push_str(&kitty::transmit(
-            id,
-            &kitty::encode_png(&image),
-            cols,
-            expanded.extra_lines,
-        ));
-        self.continuation = Some((
-            expanded.index,
-            expanded.extra_lines,
-            lanes,
-            Placed { id, cols },
-        ));
-    }
-
     fn evict(&mut self, first: usize, last: usize) {
         if self.tiles.len() <= KEPT_TILES {
             return;
@@ -496,7 +417,6 @@ mod tests {
                     cols: 4,
                 },
             )]),
-            continuation: None,
             row_lines: 2,
         };
         let (placed, row) = lookup.line(TILE_COMMITS + 3, 1).expect("placed");
@@ -515,13 +435,13 @@ mod tests {
             avatars: &avatars,
         };
         let mut images = GraphImages::new(GEOMETRY, 2, 100);
-        images.prepare(&history, 0..10, 1, None);
+        images.prepare(&history, 0..10, 1);
         let first = images.take_writes();
         assert_eq!(first.matches("a=T").count(), 1);
         wait_for_worker(&mut images);
         images.take_writes();
-        images.prepare(&history, 1..11, 1, None);
-        images.prepare(&history, 5..15, 1, None);
+        images.prepare(&history, 1..11, 1);
+        images.prepare(&history, 5..15, 1);
         assert_eq!(images.take_writes(), "");
         assert_eq!(images.take_deletes(), "");
     }
@@ -536,7 +456,7 @@ mod tests {
             avatars: &avatars,
         };
         let mut images = GraphImages::new(GEOMETRY, 2, 100);
-        images.prepare(&history, 0..10, 1, None);
+        images.prepare(&history, 0..10, 1);
         wait_for_worker(&mut images);
         assert!(images.lookup().tiles.contains_key(&1));
     }
@@ -554,7 +474,6 @@ mod tests {
             },
             0..10,
             1,
-            None,
         );
         let before = images.lookup().tiles[&0].id;
         images.take_writes();
@@ -570,7 +489,6 @@ mod tests {
             },
             0..10,
             1,
-            None,
         );
         wait_for_worker(&mut images);
         assert_ne!(images.lookup().tiles[&0].id, before);
@@ -587,45 +505,19 @@ mod tests {
             commits: &commits[..10],
             avatars: &avatars,
         };
-        images.prepare(&partial, 0..10, 1, None);
+        images.prepare(&partial, 0..10, 1);
         images.take_writes();
         let full = History {
             rows: &rows,
             commits: &commits,
             avatars: &avatars,
         };
-        images.prepare(&full, 0..10, 1, None);
+        images.prepare(&full, 0..10, 1);
         assert!(
             images
                 .take_writes()
                 .contains(&format!("r={}", TILE_COMMITS * 2))
         );
-    }
-
-    #[test]
-    fn expanded_selection_gets_a_continuation_image() {
-        let (rows, commits) = history(5);
-        let avatars = Avatars::new();
-        let history = History {
-            rows: &rows,
-            commits: &commits,
-            avatars: &avatars,
-        };
-        let mut images = GraphImages::new(GEOMETRY, 2, 100);
-        images.prepare(
-            &history,
-            0..5,
-            1,
-            Some(Expanded {
-                index: 2,
-                extra_lines: 3,
-            }),
-        );
-        let lookup = images.lookup();
-        let (placed, row) = lookup.line(2, 4).expect("continuation");
-        assert_eq!(row, 2);
-        assert_eq!(Some(placed), lookup.continuation.map(|(_, placed)| placed));
-        assert!(lookup.line(1, 2).is_none());
     }
 
     #[test]
@@ -640,7 +532,7 @@ mod tests {
         let mut images = GraphImages::new(GEOMETRY, 2, 100);
         for tile in 0..20 {
             let start = tile * TILE_COMMITS;
-            images.prepare(&history, start..start + 5, 1, None);
+            images.prepare(&history, start..start + 5, 1);
             wait_for_worker(&mut images);
         }
         assert!(images.lookup().tiles.len() <= KEPT_TILES);

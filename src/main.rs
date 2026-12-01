@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use image::DynamicImage;
@@ -28,12 +28,13 @@ use kraken::git::{
     rebase_in_progress, rebase_onto, reset_mode_question, reset_question, reset_to, run_checkout,
 };
 use kraken::render::icons::{Logo, draw_logo};
+use kraken::render::kitty::base64;
 use kraken::render::palette::PALETTE;
 use kraken::render::pixels::Geometry;
-use kraken::render::tiles::{Avatars, Expanded, GraphImages, History};
+use kraken::render::tiles::{Avatars, GraphImages, History};
 use kraken::sync::{SyncCommand, SyncEvent, SyncWorker};
 use kraken::ui::keys::{InputMode, action_for};
-use kraken::ui::state::{App, Confirmation, Effect, PendingAction, Reselect};
+use kraken::ui::state::{App, Confirmation, Effect, PendingAction, Reselect, Tone};
 use kraken::ui::view::{
     GraphWidget, LABEL_INK, LOGO_CELLS, RefLogos, ViewContext, draw, graph_area, panel_fits,
     visible_rows,
@@ -45,6 +46,9 @@ const FETCH_INTERVAL: Duration = Duration::from_secs(60);
 const TALL_ROW_LINES: u16 = 2;
 const BUSY_POLL: Duration = Duration::from_millis(16);
 const IDLE_POLL: Duration = Duration::from_millis(100);
+const SPIN_EVERY: Duration = Duration::from_millis(100);
+const NOTE_LIFETIME: Duration = Duration::from_secs(5);
+const ERROR_LIFETIME: Duration = Duration::from_secs(10);
 const BEGIN_SYNC: &str = "\x1b[?2026h";
 const END_SYNC: &str = "\x1b[?2026l";
 const GITHUB_ICON: &str = "\u{f09b}";
@@ -295,6 +299,9 @@ fn event_loop(
     let mut avatar_images = Avatars::new();
     let mut reload: Option<Reload> = None;
     let mut dirty = true;
+    let mut fetching = false;
+    let mut last_spin = Instant::now();
+    let mut shown_status = (String::new(), Instant::now());
 
     let outcome = loop {
         let size = terminal.size()?;
@@ -303,11 +310,16 @@ fn event_loop(
         for event in sync.events.try_iter() {
             dirty = true;
             match event {
-                SyncEvent::Fetching => app.sync_note = "fetching…".to_string(),
+                SyncEvent::Fetching => {
+                    fetching = true;
+                    app.sync_note = "fetching…".to_string();
+                }
                 SyncEvent::Fetched { error: None } => {
+                    fetching = false;
                     app.sync_note = format!("fetched {}", chrono::Local::now().format("%H:%M"));
                 }
                 SyncEvent::Fetched { error: Some(error) } => {
+                    fetching = false;
                     app.sync_note = format!("fetch failed: {error}")
                 }
                 SyncEvent::Changed if !app.loading_done => {
@@ -333,7 +345,7 @@ fn event_loop(
                 }
                 Loaded::Failed(error) => {
                     app.finish_loading();
-                    app.status = error;
+                    app.fail(error);
                 }
             }
         }
@@ -359,7 +371,7 @@ fn event_loop(
         for (hash, error) in details.poll() {
             dirty = true;
             if Some(&hash) == wanted.as_ref() {
-                app.status = error;
+                app.fail(error);
             }
         }
         let file_count = wanted
@@ -379,6 +391,24 @@ fn event_loop(
         if let Some(images) = screen.images.as_mut() {
             dirty |= images.poll();
         }
+        app.busy = fetching || !app.loading_done || reload.is_some();
+        if app.busy && last_spin.elapsed() >= SPIN_EVERY {
+            app.spinner = app.spinner.wrapping_add(1);
+            last_spin = Instant::now();
+            dirty = true;
+        }
+        if app.status != shown_status.0 {
+            shown_status = (app.status.clone(), Instant::now());
+        }
+        let lifetime = if app.status_tone == Tone::Error {
+            ERROR_LIFETIME
+        } else {
+            NOTE_LIFETIME
+        };
+        if !app.status.is_empty() && shown_status.1.elapsed() >= lifetime {
+            app.status.clear();
+            dirty = true;
+        }
 
         if dirty {
             app.fit_graph(page);
@@ -391,8 +421,7 @@ fn event_loop(
             dirty = false;
         }
 
-        let busy = !app.loading_done
-            || reload.is_some()
+        let busy = app.busy
             || details.in_flight() > 0
             || screen.images.as_ref().is_some_and(GraphImages::busy);
         let timeout = if busy { BUSY_POLL } else { IDLE_POLL };
@@ -457,10 +486,6 @@ fn render(
         let target = graph_area(app, full);
         let end = (app.offset + visible_rows(app, target.height)).min(app.rows.len());
         let lane_cap = (target.width / app.lane_cells.max(1)) as usize;
-        let expanded = (app.selected >= app.offset && app.selected < end).then(|| Expanded {
-            index: app.selected,
-            extra_lines: app.row_height(app.selected).saturating_sub(app.row_lines),
-        });
         images.prepare(
             &History {
                 rows: &app.rows,
@@ -469,7 +494,6 @@ fn render(
             },
             app.offset..end,
             lane_cap,
-            expanded,
         );
         writes.push_str(&images.take_writes());
         lookup = Some(images.lookup());
@@ -533,7 +557,7 @@ fn handle_key(
         Effect::Quit => return Ok(Step::Quit),
         Effect::Review { hash } => {
             if let Err(message) = review_in_tuicr(terminal, &repo.root, &hash) {
-                app.status = message;
+                app.fail(message);
             }
             screen.reset_images();
         }
@@ -549,20 +573,24 @@ fn handle_key(
             app.sync_note = "fetching…".to_string();
             let _ = sync.commands.send(SyncCommand::FetchNow);
         }
+        Effect::Copy { text, what } => match copy_to_clipboard(terminal, &text) {
+            Ok(()) => app.succeed(format!("copied the {what}: {}", short_text(&text))),
+            Err(error) => app.fail(format!("cannot copy: {error}")),
+        },
         Effect::Request(action) => ask_confirmation(repo, app, action),
         Effect::Confirmed(action) => {
-            app.status = match rewrite_history(repo, app, &action) {
-                Ok(message) => message,
-                Err(error) => first_line(&format!("{error:#}")),
-            };
+            match rewrite_history(repo, app, &action) {
+                Ok(message) => app.succeed(message),
+                Err(error) => app.fail(first_line(&format!("{error:#}"))),
+            }
             let _ = sync.commands.send(SyncCommand::Rebaseline);
             return Ok(Step::Reload(Reselect::Head));
         }
         Effect::AbortRebase => {
-            app.status = match abort_rebase(repo) {
-                Ok(()) => "rebase aborted".to_string(),
-                Err(error) => first_line(&format!("{error:#}")),
-            };
+            match abort_rebase(repo) {
+                Ok(()) => app.succeed("rebase aborted"),
+                Err(error) => app.fail(first_line(&format!("{error:#}"))),
+            }
             let _ = sync.commands.send(SyncCommand::Rebaseline);
             return Ok(Step::Reload(Reselect::Head));
         }
@@ -604,7 +632,7 @@ fn poll_reload(reload: &mut Option<Reload>, app: &mut App) -> Option<Option<Vec<
             Loaded::Batch(batch) => pending.commits.extend(batch),
             Loaded::Done => return Some(Some(std::mem::take(&mut pending.commits))),
             Loaded::Failed(error) => {
-                app.status = error;
+                app.fail(error);
                 *reload = None;
                 return Some(None);
             }
@@ -643,7 +671,7 @@ fn ask_confirmation(repo: &Repo, app: &mut App, action: PendingAction) {
                     reset_mode_question(*mode, &branch, &short(hash), leaving, changed)
                 }
                 Err(error) => {
-                    app.status = first_line(&format!("{error:#}"));
+                    app.fail(first_line(&format!("{error:#}")));
                     return;
                 }
             }
@@ -694,7 +722,7 @@ fn checkout(repo: &Repo, app: &mut App, name: &str, confirmed: bool, page: usize
         .find(|reference| reference.name == name && reference.kind != RefKind::Tag)
         .cloned()
     else {
-        app.status = format!("{name} is not a branch");
+        app.fail(format!("{name} is not a branch"));
         return;
     };
     let plan = plan_checkout(&app.refs, &chosen);
@@ -706,27 +734,57 @@ fn checkout(repo: &Repo, app: &mut App, name: &str, confirmed: bool, page: usize
                     action: PendingAction::Checkout(name.to_string()),
                 });
             }
-            Err(error) => app.status = first_line(&format!("{error:#}")),
+            Err(error) => app.fail(first_line(&format!("{error:#}"))),
         }
         return;
     }
     let succeeded = match run_checkout(repo, &plan) {
         Ok(message) => {
-            app.status = message;
+            app.succeed(message);
             true
         }
         Err(error) => {
-            app.status = first_line(&format!("{error:#}"));
+            app.fail(first_line(&format!("{error:#}")));
             false
         }
     };
     match read_refs(repo) {
         Ok(refs) => app.set_refs(refs),
-        Err(error) => app.status = first_line(&format!("{error:#}")),
+        Err(error) => app.fail(first_line(&format!("{error:#}"))),
     }
     if succeeded {
         app.focus_head(page);
     }
+}
+
+fn copy_to_clipboard(terminal: &mut DefaultTerminal, text: &str) -> Result<()> {
+    let sequence = format!("\x1b]52;c;{}\x07", base64(text.as_bytes()));
+    terminal.backend_mut().write_all(sequence.as_bytes())?;
+    terminal.backend_mut().flush()?;
+    if std::env::var_os("SSH_TTY").is_none() && cfg!(target_os = "macos") {
+        let _ = pipe_to("pbcopy", text);
+    }
+    Ok(())
+}
+
+fn pipe_to(program: &str, text: &str) -> std::io::Result<()> {
+    let mut child = std::process::Command::new(program)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes())?;
+    }
+    child.wait().map(|_| ())
+}
+
+fn short_text(text: &str) -> String {
+    let is_hash = text.len() == 40 && text.chars().all(|character| character.is_ascii_hexdigit());
+    if is_hash {
+        return text.chars().take(7).collect();
+    }
+    kraken::ui::view::truncate(text, 48)
 }
 
 fn first_line(text: &str) -> String {

@@ -50,6 +50,11 @@ pub fn action_for(key: KeyEvent, mode: InputMode) -> Option<Action> {
         KeyCode::Char('f') => Some(Action::Fetch),
         KeyCode::Enter => Some(Action::Open),
         KeyCode::Esc | KeyCode::Backspace => Some(Action::Back),
+        KeyCode::Char('y') => Some(Action::CopyHash),
+        KeyCode::Char('Y') => Some(Action::CopySubject),
+        KeyCode::Char('n') => Some(Action::NextMatch),
+        KeyCode::Char('N') => Some(Action::PrevMatch),
+        KeyCode::Char('z') => Some(Action::Center),
         KeyCode::Char('>') => Some(Action::WidenGraph),
         KeyCode::Char('<') => Some(Action::NarrowGraph),
         KeyCode::Char('q') => Some(Action::Quit),
@@ -58,10 +63,21 @@ pub fn action_for(key: KeyEvent, mode: InputMode) -> Option<Action> {
 }
 
 fn picker_action(key: KeyEvent) -> Option<Action> {
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-        return Some(Action::Quit);
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('c') => Some(Action::Quit),
+            KeyCode::Char('n' | 'j') => Some(Action::PickerDown),
+            KeyCode::Char('p' | 'k') => Some(Action::PickerUp),
+            KeyCode::Char('d') => Some(Action::PickerPageDown),
+            KeyCode::Char('u') => Some(Action::PickerClear),
+            _ => None,
+        };
     }
     match key.code {
+        KeyCode::Tab => Some(Action::PickerDown),
+        KeyCode::BackTab => Some(Action::PickerUp),
+        KeyCode::PageDown => Some(Action::PickerPageDown),
+        KeyCode::PageUp => Some(Action::PickerPageUp),
         KeyCode::Esc => Some(Action::Back),
         KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
             Some(Action::PickerCheckout)
@@ -228,6 +244,39 @@ mod tests {
             action_for(key(KeyCode::Char('/')), InputMode::Normal),
             Some(Action::OpenFinder)
         );
+    }
+
+    #[test]
+    fn lists_move_with_control_keys_tab_and_pages() {
+        let control = |character| KeyEvent::new(KeyCode::Char(character), KeyModifiers::CONTROL);
+        for (event, action) in [
+            (control('n'), Action::PickerDown),
+            (control('j'), Action::PickerDown),
+            (control('p'), Action::PickerUp),
+            (control('k'), Action::PickerUp),
+            (control('u'), Action::PickerClear),
+            (key(KeyCode::Tab), Action::PickerDown),
+            (key(KeyCode::BackTab), Action::PickerUp),
+            (key(KeyCode::PageDown), Action::PickerPageDown),
+            (key(KeyCode::PageUp), Action::PickerPageUp),
+        ] {
+            assert_eq!(action_for(event, InputMode::Picker), Some(action));
+        }
+    }
+
+    #[test]
+    fn copy_repeat_find_and_center_keys() {
+        for (code, action) in [
+            (KeyCode::Char('y'), Action::CopyHash),
+            (KeyCode::Char('Y'), Action::CopySubject),
+            (KeyCode::Char('n'), Action::NextMatch),
+            (KeyCode::Char('N'), Action::PrevMatch),
+            (KeyCode::Char('z'), Action::Center),
+            (KeyCode::Char('>'), Action::WidenGraph),
+            (KeyCode::Char('<'), Action::NarrowGraph),
+        ] {
+            assert_eq!(action_for(key(code), InputMode::Normal), Some(action));
+        }
     }
 
     #[test]

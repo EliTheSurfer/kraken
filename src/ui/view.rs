@@ -8,7 +8,7 @@ use ratatui_image::Image;
 use ratatui_image::protocol::Protocol;
 
 use super::finder::EntryKind;
-use super::state::{App, Focus, PickerPurpose};
+use super::state::{App, Focus, PickerPurpose, Tone};
 use crate::git::{Detail, Head, Ref, RefBadge, RefKind, ref_badges};
 use crate::render::kitty::place_row;
 use crate::render::palette::rgb;
@@ -75,6 +75,12 @@ const COMMIT_ICON: &str = "\u{f417}";
 const BRANCH_ICON: &str = "\u{e725}";
 const RESET_ICON: &str = "\u{f0e2}";
 const PANEL_TEXT: Color = Color::Rgb(200, 204, 214);
+const DROPDOWN: Color = Color::Rgb(34, 38, 52);
+const KEY: Color = Color::Rgb(238, 146, 60);
+const SUCCESS: Color = Color::Rgb(122, 196, 80);
+const FAILURE: Color = Color::Rgb(236, 96, 96);
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const DROPDOWN_INDENT: u16 = 1;
 
 pub fn graph_columns(app: &App, main_width: u16) -> u16 {
     let lanes = u16::try_from(app.graph_lanes.max(1)).unwrap_or(u16::MAX);
@@ -127,16 +133,8 @@ pub fn panel_fits(width: u16) -> bool {
 }
 
 pub fn visible_rows(app: &App, height: u16) -> usize {
-    let mut used = 0u16;
-    let mut count = 0;
-    for index in app.offset..app.commits.len() {
-        used += app.row_height(index);
-        if used > height {
-            break;
-        }
-        count += 1;
-    }
-    count
+    let fitting = usize::from(height / app.row_height());
+    fitting.min(app.commits.len().saturating_sub(app.offset))
 }
 
 pub fn graph_area(app: &App, full: Rect) -> Rect {
@@ -245,18 +243,12 @@ fn draw_rows(frame: &mut Frame, app: &App, context: &ViewContext, main: Rect, co
     let visible = visible_rows(app, main.height);
     let tall = app.row_lines > 1;
     let head = app.head_hash();
-    let mut y = main.y;
-    for index in app.offset..app.offset + visible {
+    let height = app.row_height();
+    for (position, index) in (app.offset..app.offset + visible).enumerate() {
         let Some(commit) = app.commits.get(index) else {
             break;
         };
-        let height = app.row_height(index);
-        if y + height > main.y + main.height {
-            break;
-        }
-        let row_y = y;
-        y += height;
-        let y = row_y;
+        let y = main.y + position as u16 * height;
         let background = if index == app.selected {
             Some(SELECTED)
         } else if head.as_deref() == Some(commit.hash.as_str()) {
@@ -359,6 +351,57 @@ fn draw_rows(frame: &mut Frame, app: &App, context: &ViewContext, main: Rect, co
                 cell(date_area, y + 1),
             );
         }
+    }
+    draw_ref_dropdown(frame, app, context, main, refs_area, visible);
+}
+
+fn draw_ref_dropdown(
+    frame: &mut Frame,
+    app: &App,
+    context: &ViewContext,
+    main: Rect,
+    refs_area: Rect,
+    visible: usize,
+) {
+    let hidden = app.hidden_refs(app.selected);
+    let on_screen = app.selected >= app.offset && app.selected < app.offset + visible;
+    if hidden == 0 || !on_screen {
+        return;
+    }
+    let height = app.row_height();
+    let row_top = main.y + (app.selected - app.offset) as u16 * height;
+    let below = row_top + height;
+    let lines = (hidden as u16).min(main.height);
+    let top = if below + lines <= main.bottom() {
+        below
+    } else {
+        row_top.saturating_sub(lines).max(main.y)
+    };
+    let area = Rect {
+        y: top,
+        height: lines,
+        ..refs_area
+    };
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::default().style(Style::default().bg(DROPDOWN)), area);
+    let color_index = app.rows[app.selected].color;
+    let badges = ref_badges(&ordered_refs(app, app.selected));
+    let width = refs_area.width.saturating_sub(DROPDOWN_INDENT) as usize;
+    for (line, badge) in badges
+        .iter()
+        .skip(badges.len() - hidden)
+        .take(usize::from(lines))
+        .enumerate()
+    {
+        let label = ref_label(app, badge, "", width, color_index, context);
+        let label_area = Rect {
+            x: refs_area.x + DROPDOWN_INDENT,
+            y: top + line as u16,
+            width: refs_area.width.saturating_sub(DROPDOWN_INDENT),
+            height: 1,
+        };
+        frame.render_widget(Paragraph::new(label.line), label_area);
+        draw_logos(frame, context, &label.marks, color_index, label_area);
     }
 }
 
@@ -662,36 +705,104 @@ fn status_color(status: char) -> Color {
     }
 }
 
-pub fn hint_text(app: &App) -> &'static str {
+type Hint = (&'static str, &'static str);
+
+const HELP_HINT: Hint = ("?", "help");
+const HELP_WIDTH: u16 = 108;
+const HINT_GAP: &str = "  ";
+
+pub fn hints(app: &App) -> Vec<Hint> {
     if app.help_open {
-        return "j/k scroll · ?/esc/q close help";
+        return vec![("j/k", "scroll"), ("?/esc/q", "close help")];
     }
     if app.confirm.is_some() {
-        return "y confirm · any other key cancels";
+        return vec![("y", "confirm"), ("any other key", "cancels")];
     }
     if let Some(picker) = &app.picker {
         return match picker.purpose {
-            PickerPurpose::Checkout => "type to filter · ↑/↓ move · enter check out · esc cancel",
-            PickerPurpose::Reset => "↑/↓ choose the mode · enter reset · esc cancel",
-            PickerPurpose::Jump | PickerPurpose::Find => {
-                "type to filter · ↑/↓ move · enter jump · shift-enter check out · esc close"
-            }
+            PickerPurpose::Checkout => vec![
+                ("type", "to filter"),
+                ("↑/↓", "move"),
+                ("enter", "check out"),
+                ("esc", "cancel"),
+            ],
+            PickerPurpose::Reset => vec![
+                ("↑/↓", "choose the mode"),
+                ("enter", "reset"),
+                ("esc", "cancel"),
+            ],
+            PickerPurpose::Jump | PickerPurpose::Find => vec![
+                ("type", "to filter"),
+                ("↑/↓", "move"),
+                ("enter", "jump"),
+                ("shift-enter", "check out"),
+                ("ctrl-u", "clear"),
+                ("esc", "close"),
+            ],
         };
     }
     if app.focus == Focus::Detail {
-        return "j/k files · enter review in tuicr · tab/esc back to graph · ? help";
+        return vec![
+            ("j/k", "files"),
+            ("enter", "review in tuicr"),
+            ("y", "copy hash"),
+            ("tab/esc", "back to graph"),
+            HELP_HINT,
+        ];
     }
-    "j/k move · / find · b branches · ]/[ ref · h HEAD · space check out · R reset · r rebase · f fetch · enter tuicr · tab files · ? help · q quit"
+    let mut graph = Vec::new();
+    if app.rebasing {
+        graph.push(("x", "abort rebase"));
+    }
+    graph.extend([
+        ("j/k", "move"),
+        ("/", "find"),
+        ("b", "branches"),
+        ("space", "check out"),
+        ("enter", "review"),
+        ("tab", "files"),
+        ("y", "copy hash"),
+        ("]/[", "next ref"),
+        ("h", "HEAD"),
+        ("n/N", "next match"),
+        ("R", "reset"),
+        ("r", "rebase"),
+        ("f", "fetch"),
+        ("q", "quit"),
+        HELP_HINT,
+    ]);
+    graph
+}
+
+fn hint_width((key, label): Hint) -> usize {
+    key.chars().count() + 1 + label.chars().count() + HINT_GAP.len()
+}
+
+pub fn fitting_hints(hints: &[Hint], width: usize) -> Vec<Hint> {
+    let closing = hints.last().copied().filter(|hint| *hint == HELP_HINT);
+    let reserved = closing.map_or(0, hint_width);
+    let mut used = 1 + reserved;
+    let mut kept: Vec<Hint> = Vec::new();
+    for hint in hints.iter().copied().filter(|hint| Some(*hint) != closing) {
+        used += hint_width(hint);
+        if used > width {
+            break;
+        }
+        kept.push(hint);
+    }
+    kept.extend(closing);
+    kept
 }
 
 fn draw_hints(frame: &mut Frame, app: &App, area: Rect) {
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            format!(" {}", hint_text(app)),
-            Style::default().fg(HEADER),
-        )),
-        area,
-    );
+    let key_style = Style::default().fg(KEY).add_modifier(Modifier::BOLD);
+    let label_style = Style::default().fg(HEADER);
+    let mut spans = vec![Span::raw(" ")];
+    for (key, label) in fitting_hints(&hints(app), area.width as usize) {
+        spans.push(Span::styled(key, key_style));
+        spans.push(Span::styled(format!(" {label}{HINT_GAP}"), label_style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 const HELP: &[(&str, &[(&str, &str)])] = &[
@@ -700,9 +811,14 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("j / k, ↓ / ↑", "next / previous commit"),
             ("g / G", "first / last commit"),
-            ("ctrl-d / ctrl-u", "half page down / up"),
+            ("ctrl-d / ctrl-u", "half page down / up, the view follows"),
+            ("ctrl-f / ctrl-b", "page down / up (also PgDn / PgUp)"),
+            ("ctrl-e / ctrl-y", "scroll the view, the selection stays"),
+            ("z", "center the view on the selection"),
             ("] / [", "next / previous commit with a branch or tag"),
             ("h", "jump to the checked-out commit"),
+            ("n / N", "next / previous commit of the last find"),
+            ("y / Y", "copy the hash / the subject"),
             ("enter", "review the commit in tuicr"),
             (
                 "space",
@@ -723,6 +839,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             ("tab", "focus the detail panel"),
             ("d", "show / hide the detail panel"),
+            ("< / >", "narrow / widen the graph column"),
         ],
     ),
     (
@@ -730,7 +847,9 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("/", "fuzzy find a commit, branch or tag"),
             ("b", "fuzzy find a branch or tag"),
-            ("↑ / ↓", "move in the list"),
+            ("↑ / ↓, ctrl-n / ctrl-p", "move in the list (also tab)"),
+            ("PgDn / PgUp", "move ten entries"),
+            ("ctrl-u", "clear the filter"),
             ("enter", "jump to it"),
             ("shift-enter", "check out the highlighted branch"),
             ("esc", "close the list"),
@@ -756,7 +875,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
 
 fn draw_help(frame: &mut Frame, full: Rect, scroll: usize) {
     let rows: u16 = HELP.iter().map(|(_, keys)| keys.len() as u16 + 2).sum();
-    let width = 92.min(full.width);
+    let width = HELP_WIDTH.min(full.width);
     let height = (rows + 2).min(full.height);
     let area = Rect {
         x: full.x + (full.width - width) / 2,
@@ -781,7 +900,7 @@ fn draw_help(frame: &mut Frame, full: Rect, scroll: usize) {
         )));
         for (key, description) in *keys {
             lines.push(Line::from(vec![
-                Span::styled(format!("   {key:<17}"), Style::default().fg(MATCH)),
+                Span::styled(format!("   {key:<24}"), Style::default().fg(MATCH)),
                 Span::styled(description.to_string(), Style::default().fg(PANEL_TEXT)),
             ]));
         }
@@ -810,15 +929,24 @@ fn draw_status(frame: &mut Frame, app: &App, context: &ViewContext, area: Rect) 
     } else {
         format!(" · {}", app.sync_note)
     };
+    let spinner = if app.busy {
+        SPINNER[app.spinner % SPINNER.len()]
+    } else {
+        ' '
+    };
     let text = format!(
-        " {} · {} · {} commits{}{}  {}",
+        " {spinner} {} · {} · {} commits{}{}  ",
         context.repo_name,
         head,
         app.commits.len(),
         loading,
         sync,
-        app.status
     );
+    let tone = match app.status_tone {
+        Tone::Info => PANEL_TEXT,
+        Tone::Success => SUCCESS,
+        Tone::Error => FAILURE,
+    };
     let mut spans = Vec::new();
     if app.rebasing {
         spans.push(Span::styled(
@@ -832,6 +960,10 @@ fn draw_status(frame: &mut Frame, app: &App, context: &ViewContext, area: Rect) 
     spans.push(Span::styled(
         text,
         Style::default().fg(HEADER).bg(Color::Rgb(28, 30, 40)),
+    ));
+    spans.push(Span::styled(
+        app.status.clone(),
+        Style::default().fg(tone).bg(Color::Rgb(28, 30, 40)),
     ));
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -849,14 +981,18 @@ fn draw_picker(frame: &mut Frame, app: &App, full: Rect, remote_icon: &str) {
         height,
     };
     frame.render_widget(Clear, area);
+    let title = match picker.purpose {
+        PickerPurpose::Jump => "Jump to branch or tag",
+        PickerPurpose::Find => "Find a commit, branch or tag",
+        PickerPurpose::Checkout => "Check out a branch",
+        PickerPurpose::Reset => "Reset the current branch to this commit",
+    };
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(match picker.purpose {
-            PickerPurpose::Jump => " Jump to branch or tag ",
-            PickerPurpose::Find => " Find a commit, branch or tag ",
-            PickerPurpose::Checkout => " Check out a branch ",
-            PickerPurpose::Reset => " Reset the current branch to this commit ",
-        })
+        .title(format!(" {title} "))
+        .title_bottom(
+            Line::from(format!(" {}/{} ", picker.matches(), picker.items.len())).right_aligned(),
+        )
         .border_style(Style::default().fg(Color::Rgb(100, 140, 230)));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1191,7 +1327,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_row_expands_to_list_every_ref_and_pushes_the_next_rows_down() {
+    fn selected_row_lists_its_hidden_refs_in_a_dropdown_without_moving_the_next_rows() {
         let app = app_with_tag();
         let buffer = render(&app, 160, None);
         assert!(
@@ -1199,12 +1335,22 @@ mod tests {
             "{:?}",
             line(&buffer, 1)
         );
+        assert!(line(&buffer, 1).contains("+1"), "{:?}", line(&buffer, 1));
         assert!(line(&buffer, 2).contains("v1.0"), "{:?}", line(&buffer, 2));
         assert!(
-            line(&buffer, 3).contains("Feature work"),
+            line(&buffer, 2).contains("Feature work"),
             "{:?}",
-            line(&buffer, 3)
+            line(&buffer, 2)
         );
+        assert_eq!(buffer[(0, 2)].bg, DROPDOWN);
+    }
+
+    #[test]
+    fn unselected_rows_keep_their_refs_folded() {
+        let mut app = app_with_tag();
+        app.apply(Action::Down, 10);
+        let buffer = render(&app, 160, None);
+        assert!(!line(&buffer, 2).contains("v1.0"), "{:?}", line(&buffer, 2));
     }
 
     fn screen_text(buffer: &ratatui::buffer::Buffer) -> String {
@@ -1289,6 +1435,58 @@ mod tests {
             action: PendingAction::Checkout("x".to_string()),
         });
         assert!(last_line(&render(&app, 160, None)).contains("y confirm"));
+    }
+
+    #[test]
+    fn hints_drop_the_least_useful_keys_first_and_always_keep_help() {
+        let app = app();
+        let narrow = last_line(&render(&app, 60, None));
+        assert!(narrow.contains("j/k move"), "{narrow:?}");
+        assert!(narrow.contains("? help"), "{narrow:?}");
+        assert!(!narrow.contains("f fetch"), "{narrow:?}");
+        let wide = last_line(&render(&app, 220, None));
+        assert!(wide.contains("f fetch"), "{wide:?}");
+    }
+
+    #[test]
+    fn a_rebase_in_progress_puts_its_abort_key_first() {
+        let mut app = app();
+        app.rebasing = true;
+        assert_eq!(hints(&app)[0], ("x", "abort rebase"));
+    }
+
+    #[test]
+    fn errors_are_red_and_successes_green_in_the_status_bar() {
+        let mut app = app();
+        app.fail("cannot check out");
+        let buffer = render(&app, 160, None);
+        let status = line(&buffer, buffer.area.height - 2);
+        let x = status.find("cannot").expect("message") as u16;
+        assert_eq!(buffer[(x, buffer.area.height - 2)].fg, FAILURE);
+        app.succeed("checked out");
+        let buffer = render(&app, 160, None);
+        let status = line(&buffer, buffer.area.height - 2);
+        let x = status.find("checked").expect("message") as u16;
+        assert_eq!(buffer[(x, buffer.area.height - 2)].fg, SUCCESS);
+    }
+
+    #[test]
+    fn the_spinner_turns_while_kraken_is_busy() {
+        let mut app = app();
+        app.busy = true;
+        let first = line(&render(&app, 160, None), 18);
+        app.spinner += 1;
+        let second = line(&render(&app, 160, None), 18);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn lists_show_how_many_entries_match() {
+        let mut app = app();
+        app.apply(Action::OpenFinder, 10);
+        app.apply(Action::PickerChar('f'), 10);
+        let text = screen_text(&render(&app, 160, None));
+        assert!(text.contains("/6 "), "{text}");
     }
 
     #[test]

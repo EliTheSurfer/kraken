@@ -24,6 +24,14 @@ pub enum Action {
     ScrollUp,
     WidenGraph,
     NarrowGraph,
+    Center,
+    CopyHash,
+    CopySubject,
+    NextMatch,
+    PrevMatch,
+    PickerPageDown,
+    PickerPageUp,
+    PickerClear,
     NextRef,
     PrevRef,
     Head,
@@ -82,10 +90,19 @@ pub enum Effect {
     Request(PendingAction),
     AbortRebase,
     Fetch,
+    Copy { text: String, what: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tone {
+    Info,
+    Success,
+    Error,
 }
 
 const SCROLL_MARGIN: usize = 3;
 const MAX_GRAPH_LANES: usize = 64;
+const PICKER_PAGE: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Reselect {
@@ -202,12 +219,16 @@ pub struct App {
     pub sync_note: String,
     pub rebasing: bool,
     pub status: String,
+    pub status_tone: Tone,
+    pub busy: bool,
+    pub spinner: usize,
     pub loading_done: bool,
     pub lane_cells: u16,
     pub row_lines: u16,
     pub panel_visible: bool,
     pub graph_lanes: usize,
     graph_sized_by_hand: bool,
+    last_find: Vec<usize>,
     layout: Layout,
     index_by_hash: HashMap<String, usize>,
     refs_by_hash: HashMap<String, Vec<usize>>,
@@ -234,12 +255,16 @@ impl App {
             sync_note: String::new(),
             rebasing: false,
             status: String::new(),
+            status_tone: Tone::Info,
+            busy: false,
+            spinner: 0,
             loading_done: false,
             lane_cells: 2,
             row_lines: 1,
             panel_visible: true,
             graph_lanes: 1,
             graph_sized_by_hand: false,
+            last_find: Vec::new(),
             layout: Layout::new(),
             index_by_hash: HashMap::new(),
             refs_by_hash,
@@ -275,7 +300,7 @@ impl App {
                 }
                 None if self.loading_done => {
                     self.pending = None;
-                    self.status = "commit not found in history".to_string();
+                    self.fail("commit not found in history");
                     Effect::None
                 }
                 None => Effect::NeedMore,
@@ -311,12 +336,17 @@ impl App {
             .unwrap_or_default()
     }
 
-    pub fn row_height(&self, index: usize) -> u16 {
-        let base = self.row_lines.max(1);
-        if index != self.selected {
-            return base;
+    pub fn row_height(&self) -> u16 {
+        self.row_lines.max(1)
+    }
+
+    pub fn hidden_refs(&self, index: usize) -> usize {
+        let badges = ref_badges(&self.refs_at(index)).len();
+        let room = usize::from(self.row_height());
+        if badges <= room {
+            return 0;
         }
-        base.max(ref_badges(&self.refs_at(index)).len() as u16)
+        badges - room.saturating_sub(1).max(1)
     }
 
     pub fn head_hash(&self) -> Option<String> {
@@ -399,6 +429,72 @@ impl App {
         }
         self.pending = pending;
         self.resolve_pending(page)
+    }
+
+    pub fn say(&mut self, message: impl Into<String>) {
+        self.status = message.into();
+        self.status_tone = Tone::Info;
+    }
+
+    pub fn succeed(&mut self, message: impl Into<String>) {
+        self.status = message.into();
+        self.status_tone = Tone::Success;
+    }
+
+    pub fn fail(&mut self, message: impl Into<String>) {
+        self.status = message.into();
+        self.status_tone = Tone::Error;
+    }
+
+    fn copy(&self, what: &str, text: String) -> Effect {
+        if text.is_empty() {
+            return Effect::None;
+        }
+        Effect::Copy {
+            text,
+            what: what.to_string(),
+        }
+    }
+
+    fn step_match(&mut self, forward: bool, page: usize) -> Effect {
+        if self.last_find.is_empty() {
+            self.say("nothing to repeat: find commits with / first");
+            return Effect::None;
+        }
+        let next = if forward {
+            self.last_find
+                .iter()
+                .position(|&index| index > self.selected)
+                .unwrap_or(0)
+        } else {
+            self.last_find
+                .iter()
+                .rposition(|&index| index < self.selected)
+                .unwrap_or(self.last_find.len() - 1)
+        };
+        let index = self.last_find[next];
+        let total = self.last_find.len();
+        let effect = self.select_centered(index, page);
+        self.say(format!("match {} of {total}", next + 1));
+        effect
+    }
+
+    fn remember_find(&mut self) {
+        let Some(picker) = &self.picker else {
+            return;
+        };
+        if picker.purpose != PickerPurpose::Find || picker.filter.trim().is_empty() {
+            return;
+        }
+        let mut found: Vec<usize> = picker
+            .ranked
+            .iter()
+            .map(|ranked| &picker.items[ranked.entry])
+            .filter(|entry| entry.kind == EntryKind::Commit)
+            .filter_map(|entry| self.index_by_hash.get(&entry.target).copied())
+            .collect();
+        found.sort_unstable();
+        self.last_find = found;
     }
 
     pub fn fit_graph(&mut self, visible: usize) {
@@ -515,7 +611,7 @@ impl App {
             return match action {
                 Action::Confirm(true) => Effect::Confirmed(confirmation.action),
                 _ => {
-                    self.status = "cancelled".to_string();
+                    self.say("cancelled");
                     Effect::None
                 }
             };
@@ -574,6 +670,31 @@ impl App {
             Action::ScrollUp => self.scroll_view(-1, page),
             Action::WidenGraph => self.resize_graph(1),
             Action::NarrowGraph => self.resize_graph(-1),
+            Action::Center => {
+                self.offset = self
+                    .selected
+                    .saturating_sub(page / 2)
+                    .min(self.max_offset(page));
+                Effect::None
+            }
+            Action::CopyHash => {
+                let hash = self
+                    .commits
+                    .get(self.selected)
+                    .map(|commit| commit.hash.clone())
+                    .unwrap_or_default();
+                self.copy("hash", hash)
+            }
+            Action::CopySubject => {
+                let subject = self
+                    .commits
+                    .get(self.selected)
+                    .map(|commit| commit.subject.clone())
+                    .unwrap_or_default();
+                self.copy("subject", subject)
+            }
+            Action::NextMatch => self.step_match(true, page),
+            Action::PrevMatch => self.step_match(false, page),
             Action::NextRef => match (self.selected + 1..self.commits.len())
                 .find(|&index| !self.refs_at(index).is_empty())
             {
@@ -639,7 +760,7 @@ impl App {
                     .collect();
                 match branches.len() {
                     0 => {
-                        self.status = "no branch on this commit".to_string();
+                        self.say("no branch on this commit");
                         Effect::None
                     }
                     1 => Effect::Checkout {
@@ -713,12 +834,18 @@ impl App {
                 picker.cursor = (picker.cursor + 1).min(picker.matches().saturating_sub(1))
             }
             Action::PickerUp => picker.cursor = picker.cursor.saturating_sub(1),
+            Action::PickerPageDown => {
+                picker.cursor =
+                    (picker.cursor + PICKER_PAGE).min(picker.matches().saturating_sub(1))
+            }
+            Action::PickerPageUp => picker.cursor = picker.cursor.saturating_sub(PICKER_PAGE),
+            Action::PickerClear => picker.set_filter(String::new()),
             Action::PickerCheckout => {
                 let Some(entry) = picker.selected() else {
                     return Effect::None;
                 };
                 if !matches!(entry.kind, EntryKind::Local | EntryKind::Remote) {
-                    self.status = "pick a branch to check out".to_string();
+                    self.say("pick a branch to check out");
                     return Effect::None;
                 }
                 self.picker = None;
@@ -748,6 +875,7 @@ impl App {
             }
             Action::PickerConfirm => {
                 let target = picker.selected().map(|entry| entry.target);
+                self.remember_find();
                 self.picker = None;
                 if let Some(hash) = target {
                     return self.jump_to(hash, page);
@@ -976,7 +1104,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_row_grows_to_one_line_per_ref() {
+    fn rows_keep_their_height_and_count_the_refs_that_do_not_fit() {
         let mut app = app_with(
             3,
             vec![
@@ -988,12 +1116,8 @@ mod tests {
             "main",
         );
         app.row_lines = 2;
-        assert_eq!(
-            (app.row_height(0), app.row_height(1), app.row_height(2)),
-            (3, 2, 2)
-        );
-        app.apply(Action::Down, 10);
-        assert_eq!((app.row_height(0), app.row_height(1)), (2, 2));
+        assert_eq!(app.row_height(), 2);
+        assert_eq!((app.hidden_refs(0), app.hidden_refs(1)), (2, 0));
     }
 
     fn remote(name: &str, target: &str) -> Ref {
@@ -1401,6 +1525,77 @@ mod tests {
         app.finish_loading();
         app.resolve_pending(10);
         assert_eq!((app.selected, app.status.as_str()), (2, ""));
+    }
+
+    #[test]
+    fn y_copies_the_hash_and_capital_y_the_subject() {
+        let mut app = app_with(3, vec![], "main");
+        app.apply(Action::Down, 10);
+        assert_eq!(
+            app.apply(Action::CopyHash, 10),
+            Effect::Copy {
+                text: "c1".to_string(),
+                what: "hash".to_string()
+            }
+        );
+        assert_eq!(
+            app.apply(Action::CopySubject, 10),
+            Effect::Copy {
+                text: "subject c1".to_string(),
+                what: "subject".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn n_and_capital_n_walk_the_commits_of_the_last_find_and_wrap() {
+        let mut app = app_with(30, vec![], "main");
+        app.apply(Action::OpenFinder, 10);
+        for character in "subject c2".chars() {
+            app.apply(Action::PickerChar(character), 10);
+        }
+        app.apply(Action::PickerConfirm, 10);
+        let first = app.selected;
+        app.apply(Action::NextMatch, 10);
+        let second = app.selected;
+        assert!(second > first, "{first} then {second}");
+        app.apply(Action::PrevMatch, 10);
+        assert_eq!(app.selected, first);
+        app.apply(Action::Top, 10);
+        app.apply(Action::PrevMatch, 10);
+        assert!(
+            app.status
+                .starts_with(&format!("match {}", app.last_find.len()))
+        );
+    }
+
+    #[test]
+    fn n_without_a_previous_find_explains_what_to_do() {
+        let mut app = app_with(3, vec![], "main");
+        assert_eq!(app.apply(Action::NextMatch, 10), Effect::None);
+        assert!(app.status.contains("/"), "{}", app.status);
+    }
+
+    #[test]
+    fn z_centers_the_view_on_the_selection() {
+        let mut app = app_with(60, vec![], "main");
+        for _ in 0..20 {
+            app.apply(Action::Down, 10);
+        }
+        app.apply(Action::Center, 10);
+        assert_eq!((app.selected, app.offset), (20, 15));
+    }
+
+    #[test]
+    fn lists_page_and_clear_their_filter() {
+        let mut app = app_with(40, vec![], "main");
+        app.apply(Action::OpenFinder, 10);
+        app.apply(Action::PickerPageDown, 10);
+        assert_eq!(app.picker.as_ref().expect("picker").cursor, 10);
+        app.apply(Action::PickerChar('z'), 10);
+        app.apply(Action::PickerClear, 10);
+        let picker = app.picker.as_ref().expect("picker");
+        assert_eq!((picker.filter.as_str(), picker.matches()), ("", 40));
     }
 
     #[test]
