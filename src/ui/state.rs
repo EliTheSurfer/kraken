@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::git::{Commit, Head, Refs, ResetMode, ref_badges};
 use crate::graph::{Layout, Row};
-use crate::ui::finder::{Entry, EntryKind, Ranked, rank};
+use crate::ui::finder::{Entry, EntryKind, haystacks, label_matches, order};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Focus {
@@ -122,7 +122,8 @@ pub struct RefPicker {
     pub cursor: usize,
     pub items: Vec<Entry>,
     pub purpose: PickerPurpose,
-    ranked: Vec<Ranked>,
+    haystacks: Vec<nucleo_matcher::Utf32String>,
+    ranked: Vec<usize>,
 }
 
 fn ref_entry(reference: &crate::git::Ref) -> Entry {
@@ -162,17 +163,19 @@ fn index_refs(refs: &Refs) -> HashMap<String, Vec<usize>> {
 
 impl RefPicker {
     pub fn new(items: Vec<Entry>, purpose: PickerPurpose) -> RefPicker {
-        let ranked = rank("", &items);
+        let haystacks = haystacks(&items);
+        let ranked = order("", &haystacks);
         RefPicker {
             filter: String::new(),
             cursor: 0,
             items,
             purpose,
+            haystacks,
             ranked,
         }
     }
 
-    pub fn visible(&self) -> Vec<(&Entry, &[usize])> {
+    pub fn visible(&self) -> Vec<(&Entry, Vec<usize>)> {
         self.window(0, self.ranked.len())
     }
 
@@ -180,17 +183,20 @@ impl RefPicker {
         self.ranked.len()
     }
 
-    pub fn window(&self, start: usize, count: usize) -> Vec<(&Entry, &[usize])> {
+    pub fn window(&self, start: usize, count: usize) -> Vec<(&Entry, Vec<usize>)> {
         self.ranked
             .iter()
             .skip(start)
             .take(count)
-            .map(|ranked| (&self.items[ranked.entry], ranked.label_matches.as_slice()))
+            .map(|&entry| {
+                let entry = &self.items[entry];
+                (entry, label_matches(&self.filter, entry))
+            })
             .collect()
     }
 
     fn set_filter(&mut self, filter: String) {
-        self.ranked = rank(&filter, &self.items);
+        self.ranked = order(&filter, &self.haystacks);
         self.filter = filter;
         self.cursor = 0;
     }
@@ -198,7 +204,7 @@ impl RefPicker {
     fn selected(&self) -> Option<Entry> {
         self.ranked
             .get(self.cursor)
-            .map(|ranked| self.items[ranked.entry].clone())
+            .map(|&entry| self.items[entry].clone())
     }
 }
 
@@ -220,6 +226,7 @@ pub struct App {
     pub rebasing: bool,
     pub status: String,
     pub status_tone: Tone,
+    pub status_serial: u64,
     pub busy: bool,
     pub spinner: usize,
     pub loading_done: bool,
@@ -256,6 +263,7 @@ impl App {
             rebasing: false,
             status: String::new(),
             status_tone: Tone::Info,
+            status_serial: 0,
             busy: false,
             spinner: 0,
             loading_done: false,
@@ -389,6 +397,7 @@ impl App {
         self.rows.clear();
         self.layout = Layout::new();
         self.index_by_hash.clear();
+        self.last_find.clear();
         self.selected = 0;
         self.offset = 0;
         self.loading_done = false;
@@ -434,16 +443,19 @@ impl App {
     pub fn say(&mut self, message: impl Into<String>) {
         self.status = message.into();
         self.status_tone = Tone::Info;
+        self.status_serial += 1;
     }
 
     pub fn succeed(&mut self, message: impl Into<String>) {
         self.status = message.into();
         self.status_tone = Tone::Success;
+        self.status_serial += 1;
     }
 
     pub fn fail(&mut self, message: impl Into<String>) {
         self.status = message.into();
         self.status_tone = Tone::Error;
+        self.status_serial += 1;
     }
 
     fn copy(&self, what: &str, text: String) -> Effect {
@@ -489,7 +501,7 @@ impl App {
         let mut found: Vec<usize> = picker
             .ranked
             .iter()
-            .map(|ranked| &picker.items[ranked.entry])
+            .map(|&entry| &picker.items[entry])
             .filter(|entry| entry.kind == EntryKind::Commit)
             .filter_map(|entry| self.index_by_hash.get(&entry.target).copied())
             .collect();
@@ -1615,6 +1627,27 @@ mod tests {
         assert_eq!((app.selected, app.offset), (20, 0));
         app.fit_to_page(10);
         assert_eq!((app.selected, app.offset), (20, 14));
+    }
+
+    #[test]
+    fn a_new_history_forgets_the_matches_of_the_last_find() {
+        let mut app = app_with(30, vec![], "main");
+        app.apply(Action::OpenFinder, 10);
+        for character in "subject c2".chars() {
+            app.apply(Action::PickerChar(character), 10);
+        }
+        app.apply(Action::PickerConfirm, 10);
+        app.clear_history();
+        assert_eq!(app.apply(Action::NextMatch, 10), Effect::None);
+    }
+
+    #[test]
+    fn repeating_a_message_counts_as_a_new_one() {
+        let mut app = app_with(1, vec![], "main");
+        app.succeed("copied");
+        let first = app.status_serial;
+        app.succeed("copied");
+        assert_ne!(app.status_serial, first);
     }
 
     #[test]

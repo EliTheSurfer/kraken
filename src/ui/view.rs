@@ -82,6 +82,7 @@ const FAILURE: Color = Color::Rgb(236, 96, 96);
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const DROPDOWN_INDENT: u16 = 1;
 const FILE_GAP: &str = "  ";
+const CONFIRM_MIN_WIDTH: u16 = 30;
 
 pub fn graph_columns(app: &App, main_width: u16) -> u16 {
     let lanes = u16::try_from(app.graph_lanes.max(1)).unwrap_or(u16::MAX);
@@ -200,7 +201,9 @@ pub fn draw(frame: &mut Frame, app: &App, context: &ViewContext) {
 }
 
 fn draw_confirmation(frame: &mut Frame, message: &str, full: Rect) {
-    let width = (message.chars().count() as u16 + 6).clamp(30, full.width);
+    let width = (message.chars().count() as u16 + 6)
+        .max(CONFIRM_MIN_WIDTH)
+        .min(full.width);
     let area = Rect {
         x: full.x + (full.width - width) / 2,
         y: full.y + full.height.saturating_sub(5) / 2,
@@ -1413,6 +1416,17 @@ mod tests {
         let text = screen_text(&render(&app, 160, None));
         assert!(text.contains("Reset staging to origin/staging?"), "{text}");
         assert!(text.contains("[y/N]"), "{text}");
+    }
+
+    #[test]
+    fn a_confirmation_fits_a_terminal_narrower_than_its_minimum() {
+        let mut app = app();
+        app.confirm = Some(crate::ui::state::Confirmation {
+            message: "Reset?".to_string(),
+            action: PendingAction::Checkout("x".to_string()),
+        });
+        let text = screen_text(&render_sized(&app, 20, 10, None));
+        assert!(text.contains("Confirm"), "{text}");
     }
 
     #[test]

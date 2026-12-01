@@ -22,51 +22,75 @@ pub struct Ranked {
 }
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
-use nucleo_matcher::{Config, Matcher, Utf32Str};
+use nucleo_matcher::{Config, Matcher, Utf32Str, Utf32String};
 
-pub fn rank(query: &str, entries: &[Entry]) -> Vec<Ranked> {
+pub fn haystacks(entries: &[Entry]) -> Vec<Utf32String> {
+    entries
+        .iter()
+        .map(|entry| Utf32String::from(format!("{} {}", entry.label, entry.detail)))
+        .collect()
+}
+
+fn pattern(query: &str) -> Pattern {
+    Pattern::parse(query, CaseMatching::Smart, Normalization::Smart)
+}
+
+pub fn order(query: &str, haystacks: &[Utf32String]) -> Vec<usize> {
     if query.trim().is_empty() {
-        return (0..entries.len())
-            .map(|entry| Ranked {
-                entry,
-                label_matches: Vec::new(),
-            })
-            .collect();
+        return (0..haystacks.len()).collect();
     }
-    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+    let pattern = pattern(query);
     let mut matcher = Matcher::new(Config::DEFAULT);
-    let mut buffer = Vec::new();
-    let mut indices = Vec::new();
-    let mut scored: Vec<(u32, Ranked)> = entries
+    let mut scored: Vec<(u32, usize)> = haystacks
         .iter()
         .enumerate()
-        .filter_map(|(position, entry)| {
-            let haystack = format!("{} {}", entry.label, entry.detail);
-            indices.clear();
-            let score = pattern.indices(
-                Utf32Str::new(&haystack, &mut buffer),
-                &mut matcher,
-                &mut indices,
-            )?;
-            let label_length = entry.label.chars().count() as u32;
-            let mut label_matches: Vec<usize> = indices
-                .iter()
-                .filter(|&&index| index < label_length)
-                .map(|&index| index as usize)
-                .collect();
-            label_matches.sort_unstable();
-            label_matches.dedup();
-            Some((
-                score,
-                Ranked {
-                    entry: position,
-                    label_matches,
-                },
-            ))
+        .filter_map(|(position, haystack)| {
+            pattern
+                .score(haystack.slice(..), &mut matcher)
+                .map(|score| (score, position))
         })
         .collect();
-    scored.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.entry.cmp(&right.1.entry)));
-    scored.into_iter().map(|(_, ranked)| ranked).collect()
+    scored.sort_unstable_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    scored.into_iter().map(|(_, position)| position).collect()
+}
+
+pub fn label_matches(query: &str, entry: &Entry) -> Vec<usize> {
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
+    let haystack = format!("{} {}", entry.label, entry.detail);
+    let mut buffer = Vec::new();
+    let mut indices = Vec::new();
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    if pattern(query)
+        .indices(
+            Utf32Str::new(&haystack, &mut buffer),
+            &mut matcher,
+            &mut indices,
+        )
+        .is_none()
+    {
+        return Vec::new();
+    }
+    let label_length = entry.label.chars().count() as u32;
+    let mut label_matches: Vec<usize> = indices
+        .iter()
+        .filter(|&&index| index < label_length)
+        .map(|&index| index as usize)
+        .collect();
+    label_matches.sort_unstable();
+    label_matches.dedup();
+    label_matches
+}
+
+pub fn rank(query: &str, entries: &[Entry]) -> Vec<Ranked> {
+    order(query, &haystacks(entries))
+        .into_iter()
+        .map(|entry| Ranked {
+            entry,
+            label_matches: label_matches(query, &entries[entry]),
+        })
+        .collect()
 }
 
 #[cfg(test)]

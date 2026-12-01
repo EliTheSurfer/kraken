@@ -116,6 +116,7 @@ pub struct GraphImages {
     ids: IdAllocator,
     tiles: HashMap<usize, Tile>,
     in_flight: HashSet<usize>,
+    wanted_lanes: HashMap<usize, usize>,
     writes: String,
     deletes: Vec<ImageId>,
     generation: u64,
@@ -136,6 +137,7 @@ impl GraphImages {
             ids: IdAllocator::starting_at(seed),
             tiles: HashMap::new(),
             in_flight: HashSet::new(),
+            wanted_lanes: HashMap::new(),
             writes: String::new(),
             deletes: Vec::new(),
             generation: 0,
@@ -146,6 +148,7 @@ impl GraphImages {
     pub fn forget_history(&mut self) {
         self.generation += 1;
         self.in_flight.clear();
+        self.wanted_lanes.clear();
         let old: Vec<ImageId> = self.tiles.drain().map(|(_, tile)| tile.placed.id).collect();
         self.deletes.extend(old);
     }
@@ -182,10 +185,12 @@ impl GraphImages {
         let last = (visible.end.min(history.rows.len()).max(1) - 1) / TILE_COMMITS;
         for index in first..=last {
             let lanes = Self::lanes_for(history, index, lane_cap);
+            self.wanted_lanes.insert(index, lanes);
             self.ensure_visible(history, index, lanes);
         }
         for index in [first.checked_sub(1), Some(last + 1)].into_iter().flatten() {
             let lanes = Self::lanes_for(history, index, lane_cap);
+            self.wanted_lanes.insert(index, lanes);
             self.prefetch(history, index, lanes);
         }
         self.evict(first, last);
@@ -204,8 +209,11 @@ impl GraphImages {
         let finished: Vec<RenderedTile> = self.worker.done.try_iter().collect();
         let mut changed = false;
         for rendered in finished {
-            self.in_flight.remove(&rendered.index);
             if rendered.generation != self.generation {
+                continue;
+            }
+            self.in_flight.remove(&rendered.index);
+            if self.wanted_lanes.get(&rendered.index) != Some(&rendered.lanes) {
                 continue;
             }
             let better = self.tiles.get(&rendered.index).is_none_or(|tile| {
@@ -352,6 +360,7 @@ impl GraphImages {
         for index in indexes.into_iter().take(excess) {
             if let Some(tile) = self.tiles.remove(&index) {
                 self.deletes.push(tile.placed.id);
+                self.wanted_lanes.remove(&index);
             }
         }
     }
@@ -518,6 +527,22 @@ mod tests {
                 .take_writes()
                 .contains(&format!("r={}", TILE_COMMITS * 2))
         );
+    }
+
+    #[test]
+    fn a_background_tile_drawn_for_an_old_lane_count_is_dropped() {
+        let (rows, commits) = history(40);
+        let avatars = Avatars::new();
+        let history = History {
+            rows: &rows,
+            commits: &commits,
+            avatars: &avatars,
+        };
+        let mut images = GraphImages::new(GEOMETRY, 2, 100);
+        images.prepare(&history, 0..10, 1);
+        images.wanted_lanes.insert(1, 7);
+        wait_for_worker(&mut images);
+        assert!(!images.lookup().tiles.contains_key(&1));
     }
 
     #[test]

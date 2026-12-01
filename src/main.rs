@@ -302,7 +302,7 @@ fn event_loop(
     let mut dirty = true;
     let mut fetching = false;
     let mut last_spin = Instant::now();
-    let mut shown_status = (String::new(), Instant::now());
+    let mut shown_status = (0u64, Instant::now());
 
     let outcome = loop {
         let size = terminal.size()?;
@@ -323,14 +323,14 @@ fn event_loop(
                     fetching = false;
                     app.sync_note = format!("fetch failed: {error}")
                 }
-                SyncEvent::Changed if !app.loading_done => {
-                    loaded = refresh(&repo, &mut app, page)?;
-                    if let Some(images) = screen.images.as_mut() {
-                        images.forget_history();
-                    }
-                }
                 SyncEvent::Changed => {
-                    reload = Some(start_reload(&repo, &mut app, Reselect::SameCommit)?);
+                    begin_reload(
+                        &repo,
+                        &mut app,
+                        &mut loaded,
+                        &mut reload,
+                        Reselect::SameCommit,
+                    )?;
                 }
             }
         }
@@ -409,8 +409,8 @@ fn event_loop(
             last_spin = Instant::now();
             dirty = true;
         }
-        if app.status != shown_status.0 {
-            shown_status = (app.status.clone(), Instant::now());
+        if app.status_serial != shown_status.0 {
+            shown_status = (app.status_serial, Instant::now());
         }
         let lifetime = if app.status_tone == Tone::Error {
             ERROR_LIFETIME
@@ -456,7 +456,7 @@ fn event_loop(
                         break;
                     }
                     Step::Reload(reselect) => {
-                        reload = Some(start_reload(&repo, &mut app, reselect)?);
+                        begin_reload(&repo, &mut app, &mut loaded, &mut reload, reselect)?;
                     }
                     Step::Continue => {}
                 }
@@ -482,9 +482,9 @@ fn prefetch_neighbours(details: &mut DetailLoader, app: &App) {
         .iter()
         .filter_map(|step| app.selected.checked_add_signed(*step))
         .filter_map(|index| app.commits.get(index))
-        .find(|commit| details.get(&commit.hash).is_none() && !details.has_failed(&commit.hash));
+        .find(|commit| details.worth_prefetching(&commit.hash));
     if let Some(commit) = neighbour {
-        details.want(&commit.hash);
+        details.prefetch(&commit.hash);
     }
 }
 
@@ -635,6 +635,22 @@ impl Screen<'_> {
     }
 }
 
+fn begin_reload(
+    repo: &Repo,
+    app: &mut App,
+    loaded: &mut Receiver<Loaded>,
+    reload: &mut Option<Reload>,
+    reselect: Reselect,
+) -> Result<()> {
+    let reselect = match reload.as_ref() {
+        Some(pending) if pending.reselect == Reselect::Head => Reselect::Head,
+        _ => reselect,
+    };
+    *loaded = channel().1;
+    *reload = Some(start_reload(repo, app, reselect)?);
+    Ok(())
+}
+
 fn start_reload(repo: &Repo, app: &mut App, reselect: Reselect) -> Result<Reload> {
     app.rebasing = rebase_in_progress(repo);
     if let Ok(refs) = read_refs(repo) {
@@ -718,24 +734,6 @@ fn rewrite_history(repo: &Repo, app: &mut App, action: &PendingAction) -> Result
         },
         PendingAction::Checkout(_) => Ok(String::new()),
     }
-}
-
-fn refresh(repo: &Repo, app: &mut App, page: usize) -> Result<Receiver<Loaded>> {
-    let selected = app
-        .commits
-        .get(app.selected)
-        .map(|commit| commit.hash.clone());
-    app.rebasing = rebase_in_progress(repo);
-    if let Ok(refs) = read_refs(repo) {
-        app.set_refs(refs);
-    }
-    app.clear_history();
-    let loaded = spawn_loader(repo)?;
-    match selected {
-        Some(hash) => app.restore_selection(hash, page),
-        None => app.focus_head(page),
-    };
-    Ok(loaded)
 }
 
 fn checkout(repo: &Repo, app: &mut App, name: &str, confirmed: bool, page: usize) {

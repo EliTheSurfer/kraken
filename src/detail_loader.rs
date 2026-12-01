@@ -25,6 +25,8 @@ pub struct BackgroundLoader<T> {
     results: Receiver<(String, Outcome<T>)>,
     in_flight: HashSet<String>,
     failed: HashSet<String>,
+    quiet: HashSet<String>,
+    quietly_failed: HashSet<String>,
     loaded: HashMap<String, T>,
 }
 
@@ -65,11 +67,14 @@ impl<T: Send + 'static> BackgroundLoader<T> {
             results,
             in_flight: HashSet::new(),
             failed: HashSet::new(),
+            quiet: HashSet::new(),
+            quietly_failed: HashSet::new(),
             loaded: HashMap::new(),
         }
     }
 
     pub fn want(&mut self, key: &str) {
+        self.quiet.remove(key);
         if self.loaded.contains_key(key)
             || self.in_flight.contains(key)
             || self.failed.contains(key)
@@ -81,13 +86,37 @@ impl<T: Send + 'static> BackgroundLoader<T> {
         }
     }
 
+    pub fn prefetch(&mut self, key: &str) {
+        if self.loaded.contains_key(key)
+            || self.in_flight.contains(key)
+            || self.failed.contains(key)
+            || self.quietly_failed.contains(key)
+        {
+            return;
+        }
+        if self.requests.send(key.to_string()).is_ok() {
+            self.in_flight.insert(key.to_string());
+            self.quiet.insert(key.to_string());
+        }
+    }
+
+    pub fn worth_prefetching(&self, key: &str) -> bool {
+        !self.loaded.contains_key(key)
+            && !self.failed.contains(key)
+            && !self.quietly_failed.contains(key)
+    }
+
     pub fn poll(&mut self) -> Vec<(String, String)> {
         let mut errors = Vec::new();
         for (key, outcome) in self.results.try_iter() {
             self.in_flight.remove(&key);
+            let quiet = self.quiet.remove(&key);
             match outcome {
                 Outcome::Loaded(value) => {
                     self.loaded.insert(key, value);
+                }
+                Outcome::Failed(_) if quiet => {
+                    self.quietly_failed.insert(key);
                 }
                 Outcome::Failed(error) => {
                     self.failed.insert(key.clone());
@@ -105,10 +134,6 @@ impl<T: Send + 'static> BackgroundLoader<T> {
 
     pub fn loaded(&self) -> usize {
         self.loaded.len()
-    }
-
-    pub fn has_failed(&self, key: &str) -> bool {
-        self.failed.contains(key)
     }
 
     pub fn in_flight(&self) -> usize {
@@ -138,6 +163,20 @@ mod tests {
     fn the_same_hash_is_requested_once_while_in_flight() {
         let mut loader = DetailLoader::start(PathBuf::from("/nonexistent-kraken-repo"));
         loader.want("abc");
+        loader.want("abc");
+        assert_eq!(loader.in_flight(), 1);
+    }
+
+    #[test]
+    fn a_failed_prefetch_stays_silent_and_a_real_request_still_tries_again() {
+        let mut loader = DetailLoader::start(PathBuf::from("/nonexistent-kraken-repo"));
+        loader.prefetch("abc");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while loader.in_flight() > 0 && std::time::Instant::now() < deadline {
+            assert!(loader.poll().is_empty());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!loader.worth_prefetching("abc"));
         loader.want("abc");
         assert_eq!(loader.in_flight(), 1);
     }
