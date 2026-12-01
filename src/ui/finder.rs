@@ -24,11 +24,17 @@ pub struct Ranked {
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str, Utf32String};
 
+const DETAIL_SEPARATOR: char = '·';
+
 pub fn haystacks(entries: &[Entry]) -> Vec<Utf32String> {
     entries
         .iter()
-        .map(|entry| Utf32String::from(format!("{} {}", entry.label, entry.detail)))
+        .map(|entry| Utf32String::from(haystack(entry)))
         .collect()
+}
+
+fn haystack(entry: &Entry) -> String {
+    format!("{} {}", entry.label, entry.detail.replace(DETAIL_SEPARATOR, " "))
 }
 
 fn pattern(query: &str) -> Pattern {
@@ -36,17 +42,31 @@ fn pattern(query: &str) -> Pattern {
 }
 
 pub fn order(query: &str, haystacks: &[Utf32String]) -> Vec<usize> {
+    order_among(query, haystacks, 0..haystacks.len())
+}
+
+pub fn narrows(previous: &str, next: &str) -> bool {
+    !previous.trim().is_empty()
+        && next
+            .strip_prefix(previous)
+            .is_some_and(|added| added.chars().all(char::is_alphanumeric))
+}
+
+pub fn order_among(
+    query: &str,
+    haystacks: &[Utf32String],
+    candidates: impl IntoIterator<Item = usize>,
+) -> Vec<usize> {
+    let candidates = candidates.into_iter();
     if query.trim().is_empty() {
-        return (0..haystacks.len()).collect();
+        return candidates.collect();
     }
     let pattern = pattern(query);
     let mut matcher = Matcher::new(Config::DEFAULT);
-    let mut scored: Vec<(u32, usize)> = haystacks
-        .iter()
-        .enumerate()
-        .filter_map(|(position, haystack)| {
+    let mut scored: Vec<(u32, usize)> = candidates
+        .filter_map(|position| {
             pattern
-                .score(haystack.slice(..), &mut matcher)
+                .score(haystacks[position].slice(..), &mut matcher)
                 .map(|score| (score, position))
         })
         .collect();
@@ -58,7 +78,7 @@ pub fn label_matches(query: &str, entry: &Entry) -> Vec<usize> {
     if query.trim().is_empty() {
         return Vec::new();
     }
-    let haystack = format!("{} {}", entry.label, entry.detail);
+    let haystack = haystack(entry);
     let mut buffer = Vec::new();
     let mut indices = Vec::new();
     let mut matcher = Matcher::new(Config::DEFAULT);
@@ -154,6 +174,18 @@ mod tests {
             labels("renovate", &sample()),
             vec!["Update all minor dependencies".to_string()]
         );
+    }
+
+    #[test]
+    fn typing_more_letters_narrows_and_anything_else_starts_over() {
+        assert!(narrows("fea", "feat"));
+        assert!(!narrows("", "f"));
+        assert!(!narrows("feat", "fea"));
+        assert!(!narrows("feat", "feat !"));
+        let entries = sample();
+        let haystacks = haystacks(&entries);
+        let wide = order("e", &haystacks);
+        assert_eq!(order_among("ed", &haystacks, wide), order("ed", &haystacks));
     }
 
     #[test]

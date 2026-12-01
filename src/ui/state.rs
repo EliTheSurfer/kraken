@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::git::{Commit, Head, Refs, ResetMode, ref_badges};
 use crate::graph::{Layout, Row};
-use crate::ui::finder::{Entry, EntryKind, haystacks, label_matches, order};
+use crate::ui::finder::{Entry, EntryKind, haystacks, label_matches, narrows, order, order_among};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Focus {
@@ -196,7 +196,11 @@ impl RefPicker {
     }
 
     fn set_filter(&mut self, filter: String) {
-        self.ranked = order(&filter, &self.haystacks);
+        self.ranked = if narrows(&self.filter, &filter) {
+            order_among(&filter, &self.haystacks, std::mem::take(&mut self.ranked))
+        } else {
+            order(&filter, &self.haystacks)
+        };
         self.filter = filter;
         self.cursor = 0;
     }
