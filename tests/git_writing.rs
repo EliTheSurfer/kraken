@@ -1,6 +1,9 @@
 mod support;
 
-use kraken::git::{CheckoutPlan, Head, Repo, commits_dropped_by_reset, read_refs, run_checkout};
+use kraken::git::{
+    CheckoutPlan, ConsoleEvent, Head, Repo, commits_dropped_by_reset, read_refs, run_checkout,
+    stream,
+};
 use support::TestRepo;
 
 struct Clone {
@@ -45,6 +48,36 @@ fn upstream_with_feature() -> TestRepo {
     upstream.commit("feature work");
     upstream.checkout("main");
     upstream
+}
+
+#[test]
+fn a_streamed_checkout_reports_its_command_and_what_git_printed() {
+    let upstream = upstream_with_feature();
+    upstream.branch("other");
+    let repo = Repo::discover(upstream.path()).expect("discover");
+    let plan = CheckoutPlan::Switch {
+        local: "other".to_string(),
+    };
+    let (sender, events) = std::sync::mpsc::channel();
+    stream(
+        move |event| sender.send(event).expect("send"),
+        || {
+            head(&repo);
+            run_checkout(&repo, &plan)
+        },
+    )
+    .expect("switch");
+    assert_eq!(
+        events.iter().collect::<Vec<_>>(),
+        [
+            ConsoleEvent::Started("git switch other".to_string()),
+            ConsoleEvent::Line {
+                text: "Switched to branch 'other'".to_string(),
+                transient: false
+            },
+            ConsoleEvent::Finished { succeeded: true },
+        ]
+    );
 }
 
 #[test]

@@ -8,7 +8,7 @@ use ratatui_image::Image;
 use ratatui_image::protocol::Protocol;
 
 use super::finder::EntryKind;
-use super::state::{App, Focus, PickerPurpose, Tone};
+use super::state::{App, Console, Focus, PickerPurpose, Tone};
 use crate::git::{Detail, Head, Ref, RefBadge, RefKind, ref_badges};
 use crate::render::kitty::place_row;
 use crate::render::palette::rgb;
@@ -595,10 +595,45 @@ fn long_date(time: i64) -> String {
         .unwrap_or_default()
 }
 
+fn draw_console(frame: &mut Frame, console: &Console, area: Rect) {
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!("console · {}", console.title),
+            Style::default().fg(HEADER),
+        )),
+        Line::default(),
+    ];
+    for run in &console.runs {
+        lines.push(Line::from(Span::styled(
+            format!("$ {}", run.command),
+            Style::default().fg(KEY).add_modifier(Modifier::BOLD),
+        )));
+        lines.extend(
+            run.lines.iter().map(|text| {
+                Line::from(Span::styled(text.clone(), Style::default().fg(PANEL_TEXT)))
+            }),
+        );
+        if run.succeeded == Some(false) {
+            lines.push(Line::from(Span::styled(
+                "failed",
+                Style::default().fg(FAILURE),
+            )));
+        }
+        lines.push(Line::default());
+    }
+    let overflow = lines.len().saturating_sub(area.height as usize);
+    lines.drain(..overflow);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
 fn draw_panel(frame: &mut Frame, app: &App, detail: Option<&Detail>, area: Rect) {
     let block = panel_block(app);
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if let Some(console) = &app.console {
+        draw_console(frame, console, inner);
+        return;
+    }
     let Some(commit) = app.commits.get(app.selected) else {
         return;
     };
@@ -1235,6 +1270,27 @@ mod tests {
         let message_x = line(&buffer, 2).find("Feature work").expect("message") as u16;
         assert_ne!(buffer[(message_x, 2)].bg, Color::Reset);
         assert_eq!(buffer[(message_x, 3)].bg, Color::Reset);
+    }
+
+    #[test]
+    fn console_of_the_last_git_operation_replaces_the_commit_detail() {
+        let mut app = app();
+        app.open_console("check out");
+        app.console_event(crate::git::ConsoleEvent::Started(
+            "git switch main".to_string(),
+        ));
+        app.console_event(crate::git::ConsoleEvent::Line {
+            text: "Switched to branch 'main'".to_string(),
+            transient: false,
+        });
+        let buffer = render(&app, 160, Some(&detail()));
+        let screen: String = (0..buffer.area.height)
+            .map(|y| line(&buffer, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("$ git switch main"), "{screen}");
+        assert!(screen.contains("Switched to branch 'main'"), "{screen}");
+        assert!(!screen.contains("2 modified"), "{screen}");
     }
 
     #[test]

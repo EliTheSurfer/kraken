@@ -34,13 +34,13 @@ pub fn reset_to(repo: &Repo, mode: ResetMode, target: &str) -> Result<String> {
         ResetMode::Mixed => "--mixed",
         ResetMode::Hard => "--hard",
     };
-    repo.run(&["reset", "--quiet", flag, target])?;
+    repo.exec(&["reset", flag, target])?;
     let short: String = target.chars().take(7).collect();
     Ok(format!("{} reset to {short}", mode_name(mode)))
 }
 
 pub fn rebase_onto(repo: &Repo, onto: &str) -> Result<RebaseOutcome> {
-    match repo.run(&["rebase", "--quiet", onto]) {
+    match repo.exec(&["rebase", onto]) {
         Ok(_) => Ok(RebaseOutcome::Done),
         Err(_) if rebase_in_progress(repo) => Ok(RebaseOutcome::Conflict),
         Err(error) => Err(error),
@@ -56,7 +56,7 @@ pub fn rebase_in_progress(repo: &Repo) -> bool {
 }
 
 pub fn abort_rebase(repo: &Repo) -> Result<()> {
-    repo.run(&["rebase", "--abort"])?;
+    repo.exec(&["rebase", "--abort"])?;
     Ok(())
 }
 

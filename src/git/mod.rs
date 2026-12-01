@@ -1,5 +1,9 @@
+use std::cell::RefCell;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::{Sender, channel};
+use std::thread;
 
 use anyhow::{Context, Result, bail};
 
@@ -36,6 +40,112 @@ impl Repo {
     pub fn run(&self, args: &[&str]) -> Result<String> {
         git_output(&self.root, args)
     }
+
+    pub fn exec(&self, args: &[&str]) -> Result<String> {
+        let output = streamed_output(&mut command(&self.root, args), args)
+            .context("cannot run git, is it installed?")?;
+        checked(args, output)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConsoleEvent {
+    Started(String),
+    Line { text: String, transient: bool },
+    Finished { succeeded: bool },
+}
+
+type Sink = Box<dyn Fn(ConsoleEvent)>;
+
+thread_local! {
+    static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
+}
+
+pub fn stream<T>(sink: impl Fn(ConsoleEvent) + 'static, operation: impl FnOnce() -> T) -> T {
+    SINK.with(|current| *current.borrow_mut() = Some(Box::new(sink)));
+    let result = operation();
+    SINK.with(|current| current.borrow_mut().take());
+    result
+}
+
+fn emit(event: ConsoleEvent) {
+    SINK.with(|current| {
+        if let Some(sink) = current.borrow().as_ref() {
+            sink(event);
+        }
+    });
+}
+
+fn streaming() -> bool {
+    SINK.with(|current| current.borrow().is_some())
+}
+
+pub fn streamed_output(command: &mut Command, args: &[&str]) -> std::io::Result<Output> {
+    if !streaming() {
+        return command.output();
+    }
+    emit(ConsoleEvent::Started(format!("git {}", args.join(" "))));
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (pieces, received) = channel();
+    let (stdout, stderr) = thread::scope(|scope| {
+        let stdout = child.stdout.take().map(|pipe| {
+            let pieces = pieces.clone();
+            scope.spawn(move || forward_lines(pipe, &pieces))
+        });
+        let stderr = child.stderr.take().map(|pipe| {
+            let pieces = pieces.clone();
+            scope.spawn(move || forward_lines(pipe, &pieces))
+        });
+        drop(pieces);
+        for (text, transient) in received {
+            emit(ConsoleEvent::Line { text, transient });
+        }
+        let collected = |reader: Option<thread::ScopedJoinHandle<Vec<u8>>>| {
+            reader
+                .and_then(|reader| reader.join().ok())
+                .unwrap_or_default()
+        };
+        (collected(stdout), collected(stderr))
+    });
+    let status = child.wait()?;
+    emit(ConsoleEvent::Finished {
+        succeeded: status.success(),
+    });
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn forward_lines(mut pipe: impl Read, pieces: &Sender<(String, bool)>) -> Vec<u8> {
+    let mut everything = Vec::new();
+    let mut line = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(read) = pipe.read(&mut chunk) {
+        if read == 0 {
+            break;
+        }
+        everything.extend_from_slice(&chunk[..read]);
+        for byte in &chunk[..read] {
+            if *byte != b'\n' && *byte != b'\r' {
+                line.push(*byte);
+                continue;
+            }
+            if !line.is_empty() {
+                let text = String::from_utf8_lossy(&line).into_owned();
+                let _ = pieces.send((text, *byte == b'\r'));
+                line.clear();
+            }
+        }
+    }
+    if !line.is_empty() {
+        let _ = pieces.send((String::from_utf8_lossy(&line).into_owned(), false));
+    }
+    everything
 }
 
 pub fn command(dir: &Path, args: &[&str]) -> Command {
@@ -48,6 +158,10 @@ fn git_output(dir: &Path, args: &[&str]) -> Result<String> {
     let output = command(dir, args)
         .output()
         .context("cannot run git, is it installed?")?;
+    checked(args, output)
+}
+
+fn checked(args: &[&str], output: Output) -> Result<String> {
     if !output.status.success() {
         bail!(
             "git {} failed: {}",

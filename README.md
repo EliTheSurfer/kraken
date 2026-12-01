@@ -81,6 +81,10 @@ below it, and jumps (`/`, `b`, `h`, `n`) center their target when it is off scre
 
 The detail panel is shown when the terminal is at least 120 columns wide.
 
+After a git operation you start (check out, reset, rebase, fetch with `f`, push), the
+detail panel shows its console: each git command and what it prints, as it runs. The
+next key brings the commit detail back.
+
 Each commit row shows up to two branches or tags, one per line, and `+N` when it has more.
 On the selected commit the others open in a dropdown over the branch column, so the rows
 below never move.

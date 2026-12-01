@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::git::{Commit, Head, Refs, ResetMode, ref_badges};
+use crate::git::{Commit, ConsoleEvent, Head, Refs, ResetMode, ref_badges};
 use crate::graph::{Layout, Row};
 use crate::ui::finder::{Entry, EntryKind, haystacks, label_matches, narrows, order, order_among};
 
@@ -96,6 +96,20 @@ pub enum Effect {
     Fetch,
     Copy { text: String, what: String },
     Push,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CommandRun {
+    pub command: String,
+    pub lines: Vec<String>,
+    pub last_line_is_transient: bool,
+    pub succeeded: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Console {
+    pub title: String,
+    pub runs: Vec<CommandRun>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -237,6 +251,7 @@ pub struct App {
     pub status: String,
     pub status_tone: Tone,
     pub status_serial: u64,
+    pub console: Option<Console>,
     pub busy: bool,
     pub spinner: usize,
     pub loading_done: bool,
@@ -275,6 +290,7 @@ impl App {
             status: String::new(),
             status_tone: Tone::Info,
             status_serial: 0,
+            console: None,
             busy: false,
             spinner: 0,
             loading_done: false,
@@ -450,6 +466,40 @@ impl App {
         }
         self.pending = pending;
         self.resolve_pending(page)
+    }
+
+    pub fn open_console(&mut self, title: impl Into<String>) {
+        self.console = Some(Console {
+            title: title.into(),
+            runs: Vec::new(),
+        });
+    }
+
+    pub fn console_event(&mut self, event: ConsoleEvent) {
+        let Some(console) = self.console.as_mut() else {
+            return;
+        };
+        if let ConsoleEvent::Started(command) = event {
+            console.runs.push(CommandRun {
+                command,
+                ..CommandRun::default()
+            });
+            return;
+        }
+        let Some(run) = console.runs.last_mut() else {
+            return;
+        };
+        match event {
+            ConsoleEvent::Line { text, transient } => {
+                if run.last_line_is_transient {
+                    run.lines.pop();
+                }
+                run.lines.push(text);
+                run.last_line_is_transient = transient;
+            }
+            ConsoleEvent::Finished { succeeded } => run.succeeded = Some(succeeded),
+            ConsoleEvent::Started(_) => {}
+        }
     }
 
     pub fn say(&mut self, message: impl Into<String>) {
@@ -666,6 +716,7 @@ impl App {
 
     pub fn apply(&mut self, action: Action, page: usize) -> Effect {
         let page = page.max(1);
+        self.console = None;
         if let Some(confirmation) = self.confirm.take() {
             return match action {
                 Action::Confirm(true) => Effect::Confirmed(confirmation.action),
@@ -1549,6 +1600,43 @@ mod tests {
             app.apply(Action::ForcePush, 10),
             Effect::Request(PendingAction::ForcePush)
         );
+    }
+
+    #[test]
+    fn console_follows_a_command_and_progress_lines_replace_each_other() {
+        let mut app = app_with(2, vec![], "main");
+        app.open_console("push");
+        for event in [
+            ConsoleEvent::Started("git push".to_string()),
+            ConsoleEvent::Line {
+                text: "Writing objects: 50%".to_string(),
+                transient: true,
+            },
+            ConsoleEvent::Line {
+                text: "Writing objects: 100%, done.".to_string(),
+                transient: false,
+            },
+            ConsoleEvent::Finished { succeeded: true },
+        ] {
+            app.console_event(event);
+        }
+        assert_eq!(
+            app.console.as_ref().map(|console| console.runs.clone()),
+            Some(vec![CommandRun {
+                command: "git push".to_string(),
+                lines: vec!["Writing objects: 100%, done.".to_string()],
+                last_line_is_transient: false,
+                succeeded: Some(true),
+            }])
+        );
+    }
+
+    #[test]
+    fn the_next_key_closes_the_console() {
+        let mut app = app_with(2, vec![], "main");
+        app.open_console("fetch");
+        app.apply(Action::Down, 10);
+        assert_eq!(app.console, None);
     }
 
     #[test]

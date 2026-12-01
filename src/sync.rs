@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 
-use crate::git::Repo;
+use crate::git::{ConsoleEvent, Repo, stream, streamed_output};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SyncEvent {
@@ -14,6 +14,7 @@ pub enum SyncEvent {
     Fetched { error: Option<String> },
     Pushing { force: bool },
     Pushed { force: bool, error: Option<String> },
+    Console(ConsoleEvent),
     Changed,
 }
 
@@ -26,7 +27,7 @@ pub enum SyncCommand {
 pub fn fetch_all(repo: &Repo) -> Result<()> {
     run_remote(
         repo,
-        &["fetch", "--all", "--prune", "--quiet"],
+        &["fetch", "--all", "--prune", "--progress"],
         "git fetch failed",
     )
 }
@@ -36,7 +37,7 @@ pub fn push(repo: &Repo, force: bool) -> Result<()> {
         bail!("HEAD is detached, there is no branch to push");
     };
     let branch = branch.trim().to_string();
-    let mut args = vec!["push".to_string(), "--quiet".to_string()];
+    let mut args = vec!["push".to_string(), "--progress".to_string()];
     if force {
         args.push("--force-with-lease".to_string());
     }
@@ -75,11 +76,13 @@ fn run_remote(repo: &Repo, args: &[&str], fallback: &str) -> Result<()> {
         .run(&["config", "--get", "core.sshCommand"])
         .map(|command| command.trim().to_string())
         .unwrap_or_else(|_| "ssh".to_string());
-    let output = crate::git::command(&repo.root, args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_SSH_COMMAND", format!("{ssh} -o BatchMode=yes"))
-        .stdin(Stdio::null())
-        .output()?;
+    let output = streamed_output(
+        crate::git::command(&repo.root, args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_SSH_COMMAND", format!("{ssh} -o BatchMode=yes"))
+            .stdin(Stdio::null()),
+        args,
+    )?;
     if output.status.success() {
         return Ok(());
     }
@@ -124,6 +127,13 @@ pub fn fetch_due(last_fetch: Option<Instant>, now: Instant, interval: Duration) 
     last_fetch.is_none_or(|last| now.duration_since(last) >= interval)
 }
 
+fn console(events: &Sender<SyncEvent>) -> impl Fn(ConsoleEvent) + 'static {
+    let events = events.clone();
+    move |event| {
+        let _ = events.send(SyncEvent::Console(event));
+    }
+}
+
 pub struct SyncWorker {
     pub commands: Sender<SyncCommand>,
     pub events: Receiver<SyncEvent>,
@@ -144,7 +154,8 @@ impl SyncWorker {
                         if event_sender.send(SyncEvent::Pushing { force }).is_err() {
                             return;
                         }
-                        let error = push(&repo, force).err().map(|error| format!("{error:#}"));
+                        let outcome = stream(console(&event_sender), || push(&repo, force));
+                        let error = outcome.err().map(|error| format!("{error:#}"));
                         if event_sender
                             .send(SyncEvent::Pushed { force, error })
                             .is_err()
@@ -164,7 +175,12 @@ impl SyncWorker {
                     if event_sender.send(SyncEvent::Fetching).is_err() {
                         return;
                     }
-                    let error = fetch_all(&repo).err().map(|error| format!("{error:#}"));
+                    let outcome = if fetch_now {
+                        stream(console(&event_sender), || fetch_all(&repo))
+                    } else {
+                        fetch_all(&repo)
+                    };
+                    let error = outcome.err().map(|error| format!("{error:#}"));
                     last_fetch = Some(Instant::now());
                     if event_sender.send(SyncEvent::Fetched { error }).is_err() {
                         return;

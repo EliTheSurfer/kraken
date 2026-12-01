@@ -69,11 +69,11 @@ pub fn commits_dropped_by_reset(repo: &Repo, local: &str, remote: &str) -> Resul
 pub fn run_checkout(repo: &Repo, plan: &CheckoutPlan) -> Result<String> {
     match plan {
         CheckoutPlan::Switch { local } => {
-            repo.run(&["switch", "--quiet", local])?;
+            repo.exec(&["switch", local])?;
             Ok(format!("switched to {local}"))
         }
         CheckoutPlan::Track { local, remote } => {
-            repo.run(&["switch", "--quiet", "--create", local, "--track", remote])?;
+            repo.exec(&["switch", "--create", local, "--track", remote])?;
             Ok(format!("created {local} tracking {remote}"))
         }
         CheckoutPlan::Reset {
@@ -82,9 +82,9 @@ pub fn run_checkout(repo: &Repo, plan: &CheckoutPlan) -> Result<String> {
             switch_first,
         } => {
             if *switch_first {
-                repo.run(&["switch", "--quiet", local])?;
+                repo.exec(&["switch", local])?;
             }
-            repo.run(&["reset", "--quiet", "--keep", remote])?;
+            repo.exec(&["reset", "--keep", remote])?;
             Ok(format!("reset {local} to {remote}"))
         }
         CheckoutPlan::NotABranch => anyhow::bail!("not a branch"),

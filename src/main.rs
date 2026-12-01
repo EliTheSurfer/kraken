@@ -26,6 +26,7 @@ use kraken::git::{
     CheckoutPlan, Commit, CommitStream, Head, RebaseOutcome, RefKind, Repo, abort_rebase,
     changed_files, commits_dropped_by_reset, commits_leaving, plan_checkout, read_refs,
     rebase_in_progress, rebase_onto, reset_mode_question, reset_question, reset_to, run_checkout,
+    stream,
 };
 use kraken::render::icons::{Logo, draw_logo};
 use kraken::render::kitty::base64;
@@ -332,30 +333,26 @@ fn event_loop(
                     fetching = true;
                     app.sync_note = "fetching…".to_string();
                 }
-                SyncEvent::Fetched { error: None } => {
+                SyncEvent::Fetched { error } => {
                     fetching = false;
-                    app.sync_note = format!("fetched {}", chrono::Local::now().format("%H:%M"));
-                }
-                SyncEvent::Fetched { error: Some(error) } => {
-                    fetching = false;
-                    app.sync_note = format!("fetch failed: {error}")
+                    app.sync_note = match error {
+                        None => format!("fetched {}", chrono::Local::now().format("%H:%M")),
+                        Some(error) => format!("fetch failed: {error}"),
+                    };
                 }
                 SyncEvent::Pushing { force } => app.sync_note = format!("{}…", push_verb(force)),
-                SyncEvent::Pushed { force, error: None } => {
-                    app.succeed(format!(
-                        "{} {}",
-                        push_done(force),
-                        current_branch_label(&app)
-                    ));
+                SyncEvent::Pushed { force, error } => {
+                    match error {
+                        None => app.succeed(format!(
+                            "{} {}",
+                            push_done(force),
+                            current_branch_label(&app)
+                        )),
+                        Some(error) => app.fail(format!("{} failed: {error}", push_verb(force))),
+                    }
                     app.sync_note.clear();
                 }
-                SyncEvent::Pushed {
-                    force,
-                    error: Some(error),
-                } => {
-                    app.fail(format!("{} failed: {error}", push_verb(force)));
-                    app.sync_note.clear();
-                }
+                SyncEvent::Console(event) => app.console_event(event),
                 SyncEvent::Changed => {
                     begin_reload(
                         &repo,
@@ -511,7 +508,11 @@ fn event_loop(
         if let Some(effect) = deferred.take() {
             render(terminal, &app, &mut screen, &details, &avatar_images)?;
             let page = page_for(terminal.size()?.height, app.row_lines);
-            if let Step::Reload(reselect) = run_deferred(&repo, &mut app, &sync, effect, page) {
+            let mut redraw = |app: &App| {
+                let _ = render(terminal, app, &mut screen, &details, &avatar_images);
+            };
+            let step = run_deferred(&repo, &mut app, &sync, effect, page, &mut redraw);
+            if let Step::Reload(reselect) = step {
                 begin_reload(&repo, &mut app, &mut loaded, &mut reload, reselect)?;
             }
         }
@@ -639,6 +640,7 @@ fn handle_key(
         }
         Effect::Fetch => {
             app.sync_note = "fetching…".to_string();
+            app.open_console("fetch");
             let _ = sync.commands.send(SyncCommand::FetchNow);
         }
         Effect::Copy { text, what } => match copy_to_clipboard(terminal, &text) {
@@ -647,10 +649,12 @@ fn handle_key(
         },
         Effect::Push => {
             app.sync_note = format!("{}…", push_verb(false));
+            app.open_console("push");
             let _ = sync.commands.send(SyncCommand::Push { force: false });
         }
         Effect::Confirmed(PendingAction::ForcePush) => {
             app.sync_note = format!("{}…", push_verb(true));
+            app.open_console("force push");
             let _ = sync.commands.send(SyncCommand::Push { force: true });
         }
         Effect::Request(action) => ask_confirmation(repo, app, action),
@@ -672,34 +676,67 @@ fn handle_key(
     Ok(Step::Continue)
 }
 
+fn watched<T: Send>(
+    app: &mut App,
+    redraw: &mut dyn FnMut(&App),
+    operation: impl FnOnce() -> T + Send,
+) -> T {
+    let (sender, events) = channel();
+    thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            stream(
+                move |event| {
+                    let _ = sender.send(event);
+                },
+                operation,
+            )
+        });
+        for event in events {
+            app.console_event(event);
+            redraw(app);
+        }
+        match worker.join() {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
 fn run_deferred(
     repo: &Repo,
     app: &mut App,
     sync: &SyncWorker,
     effect: Effect,
     page: usize,
+    redraw: &mut dyn FnMut(&App),
 ) -> Step {
     let step = match effect {
         Effect::Checkout { name } => {
-            checkout(repo, app, &name, false, page);
+            checkout(repo, app, &name, false, page, redraw);
             if app.confirm.is_some() {
                 app.status.clear();
             }
             Step::Continue
         }
         Effect::Confirmed(PendingAction::Checkout(name)) => {
-            checkout(repo, app, &name, true, page);
+            checkout(repo, app, &name, true, page, redraw);
             Step::Continue
         }
         Effect::Confirmed(action) => {
-            match rewrite_history(repo, app, &action) {
+            app.open_console(match action {
+                PendingAction::Rebase { .. } => "rebase",
+                _ => "reset",
+            });
+            match watched(app, redraw, || rewrite_history(repo, &action)) {
                 Ok(message) => app.succeed(message),
                 Err(error) => app.fail(first_line(&format!("{error:#}"))),
             }
+            app.rebasing = rebase_in_progress(repo);
             Step::Reload(Reselect::Head)
         }
         Effect::AbortRebase => {
-            match abort_rebase(repo) {
+            app.open_console("abort rebase");
+            match watched(app, redraw, || abort_rebase(repo)) {
                 Ok(()) => app.succeed("rebase aborted"),
                 Err(error) => app.fail(first_line(&format!("{error:#}"))),
             }
@@ -821,21 +858,25 @@ fn ask_confirmation(repo: &Repo, app: &mut App, action: PendingAction) {
     app.confirm = Some(Confirmation { message, action });
 }
 
-fn rewrite_history(repo: &Repo, app: &mut App, action: &PendingAction) -> Result<String> {
+fn rewrite_history(repo: &Repo, action: &PendingAction) -> Result<String> {
     match action {
         PendingAction::Reset { mode, hash } => reset_to(repo, *mode, hash),
         PendingAction::Rebase { onto } => match rebase_onto(repo, onto)? {
             RebaseOutcome::Done => Ok(format!("rebased onto {}", short(onto))),
-            RebaseOutcome::Conflict => {
-                app.rebasing = true;
-                Ok("rebase stopped on conflicts".to_string())
-            }
+            RebaseOutcome::Conflict => Ok("rebase stopped on conflicts".to_string()),
         },
         PendingAction::Checkout(_) | PendingAction::ForcePush => Ok(String::new()),
     }
 }
 
-fn checkout(repo: &Repo, app: &mut App, name: &str, confirmed: bool, page: usize) {
+fn checkout(
+    repo: &Repo,
+    app: &mut App,
+    name: &str,
+    confirmed: bool,
+    page: usize,
+    redraw: &mut dyn FnMut(&App),
+) {
     let Some(chosen) = app
         .refs
         .refs
@@ -859,7 +900,8 @@ fn checkout(repo: &Repo, app: &mut App, name: &str, confirmed: bool, page: usize
         }
         return;
     }
-    let succeeded = match run_checkout(repo, &plan) {
+    app.open_console("check out");
+    let succeeded = match watched(app, redraw, || run_checkout(repo, &plan)) {
         Ok(message) => {
             app.succeed(message);
             true
