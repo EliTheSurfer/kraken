@@ -51,6 +51,7 @@ kraken --text     # force the Unicode graph, no images
 | `]` / `[` | next / previous commit carrying a branch or tag |
 | `/` | fuzzy find a commit (message, hash, author), branch or tag; `enter` to jump |
 | `n` / `N` | next / previous commit matched by the last `/` |
+| `ctrl-o` | go back to where you were before a jump (`/`, `b`, `h`, `n`, `g`, `G`, `]`, `[`) |
 | `b` | fuzzy find a branch or tag only |
 | `shift-enter` | in `/` or `b`, check out the highlighted branch (same rules as `space`) |
 | `h` | jump to the checked-out commit |

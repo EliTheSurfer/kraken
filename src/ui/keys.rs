@@ -28,6 +28,7 @@ pub fn action_for(key: KeyEvent, mode: InputMode) -> Option<Action> {
         KeyCode::Char('b') if control => Some(Action::PageUp),
         KeyCode::Char('e') if control => Some(Action::ScrollDown),
         KeyCode::Char('y') if control => Some(Action::ScrollUp),
+        KeyCode::Char('o') if control => Some(Action::JumpBack),
         KeyCode::Char('c') if control => Some(Action::Quit),
         KeyCode::Char('j') | KeyCode::Down => Some(Action::Down),
         KeyCode::Char('k') | KeyCode::Up => Some(Action::Up),

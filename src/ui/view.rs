@@ -851,6 +851,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("] / [", "next / previous commit with a branch or tag"),
             ("h", "jump to the checked-out commit"),
             ("n / N", "next / previous commit of the last find"),
+            ("ctrl-o", "go back to where you were before a jump"),
             ("y / Y", "copy the hash / the subject"),
             ("enter", "review the commit in tuicr"),
             (

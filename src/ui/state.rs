@@ -25,6 +25,7 @@ pub enum Action {
     WidenGraph,
     NarrowGraph,
     Center,
+    JumpBack,
     CopyHash,
     CopySubject,
     NextMatch,
@@ -103,6 +104,7 @@ pub enum Tone {
 const SCROLL_MARGIN: usize = 3;
 const MAX_GRAPH_LANES: usize = 64;
 const PICKER_PAGE: usize = 10;
+const KEPT_JUMPS: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Reselect {
@@ -240,6 +242,7 @@ pub struct App {
     pub graph_lanes: usize,
     graph_sized_by_hand: bool,
     last_find: Vec<usize>,
+    jumps: Vec<String>,
     layout: Layout,
     index_by_hash: HashMap<String, usize>,
     refs_by_hash: HashMap<String, Vec<usize>>,
@@ -277,6 +280,7 @@ impl App {
             graph_lanes: 1,
             graph_sized_by_hand: false,
             last_find: Vec::new(),
+            jumps: Vec::new(),
             layout: Layout::new(),
             index_by_hash: HashMap::new(),
             refs_by_hash,
@@ -470,6 +474,33 @@ impl App {
             text,
             what: what.to_string(),
         }
+    }
+
+    fn remember_position(&mut self) {
+        let Some(commit) = self.commits.get(self.selected) else {
+            return;
+        };
+        if self.jumps.last() == Some(&commit.hash) {
+            return;
+        }
+        self.jumps.push(commit.hash.clone());
+        if self.jumps.len() > KEPT_JUMPS {
+            self.jumps.remove(0);
+        }
+    }
+
+    fn jump_back(&mut self, page: usize) -> Effect {
+        let current = self
+            .commits
+            .get(self.selected)
+            .map(|commit| commit.hash.clone());
+        while let Some(hash) = self.jumps.pop() {
+            if Some(&hash) != current.as_ref() && self.index_by_hash.contains_key(&hash) {
+                return self.jump_to(hash, page);
+            }
+        }
+        self.say("no earlier position: ctrl-o goes back after a jump");
+        Effect::None
     }
 
     fn step_match(&mut self, forward: bool, page: usize) -> Effect {
@@ -678,6 +709,18 @@ impl App {
         ) {
             self.pending = None;
         }
+        if matches!(
+            action,
+            Action::Top
+                | Action::Bottom
+                | Action::NextRef
+                | Action::PrevRef
+                | Action::Head
+                | Action::NextMatch
+                | Action::PrevMatch
+        ) {
+            self.remember_position();
+        }
         match action {
             Action::Down => self.select(self.selected + 1, page),
             Action::Up => self.select(self.selected.saturating_sub(1), page),
@@ -717,6 +760,7 @@ impl App {
                     .unwrap_or_default();
                 self.copy("subject", subject)
             }
+            Action::JumpBack => self.jump_back(page),
             Action::NextMatch => self.step_match(true, page),
             Action::PrevMatch => self.step_match(false, page),
             Action::NextRef => match (self.selected + 1..self.commits.len())
@@ -901,6 +945,7 @@ impl App {
                 let target = picker.selected().map(|entry| entry.target);
                 self.remember_find();
                 self.picker = None;
+                self.remember_position();
                 if let Some(hash) = target {
                     return self.jump_to(hash, page);
                 }
@@ -1652,6 +1697,25 @@ mod tests {
         let first = app.status_serial;
         app.succeed("copied");
         assert_ne!(app.status_serial, first);
+    }
+
+    #[test]
+    fn ctrl_o_walks_back_through_the_jumps() {
+        let mut app = app_with(60, vec![reference("main", "c40")], "main");
+        for _ in 0..5 {
+            app.apply(Action::Down, 10);
+        }
+        app.apply(Action::Head, 10);
+        app.apply(Action::Bottom, 10);
+        app.finish_loading();
+        app.resolve_pending(10);
+        assert_eq!(app.selected, 59);
+        app.apply(Action::JumpBack, 10);
+        assert_eq!(app.selected, 40);
+        app.apply(Action::JumpBack, 10);
+        assert_eq!(app.selected, 5);
+        assert_eq!(app.apply(Action::JumpBack, 10), Effect::None);
+        assert!(app.status.contains("ctrl-o"), "{}", app.status);
     }
 
     #[test]

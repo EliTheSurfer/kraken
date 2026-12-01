@@ -34,7 +34,11 @@ pub fn haystacks(entries: &[Entry]) -> Vec<Utf32String> {
 }
 
 fn haystack(entry: &Entry) -> String {
-    format!("{} {}", entry.label, entry.detail.replace(DETAIL_SEPARATOR, " "))
+    format!(
+        "{} {}",
+        entry.label,
+        entry.detail.replace(DETAIL_SEPARATOR, " ")
+    )
 }
 
 fn pattern(query: &str) -> Pattern {

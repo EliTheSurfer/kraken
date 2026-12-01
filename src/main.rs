@@ -442,6 +442,7 @@ fn event_loop(
             continue;
         }
         let mut quit = false;
+        let mut deferred = None;
         loop {
             let event = event::read()?;
             dirty = true;
@@ -458,6 +459,10 @@ fn event_loop(
                     Step::Reload(reselect) => {
                         begin_reload(&repo, &mut app, &mut loaded, &mut reload, reselect)?;
                     }
+                    Step::Defer(effect) => {
+                        deferred = Some(effect);
+                        break;
+                    }
                     Step::Continue => {}
                 }
             }
@@ -467,6 +472,13 @@ fn event_loop(
         }
         if quit {
             break Ok(());
+        }
+        if let Some(effect) = deferred.take() {
+            render(terminal, &app, &mut screen, &details, &avatar_images)?;
+            let page = page_for(terminal.size()?.height, app.row_lines);
+            if let Step::Reload(reselect) = run_deferred(&repo, &mut app, &sync, effect, page) {
+                begin_reload(&repo, &mut app, &mut loaded, &mut reload, reselect)?;
+            }
         }
     };
     if let Some(images) = screen.images.as_mut() {
@@ -556,6 +568,7 @@ enum Step {
     Continue,
     Quit,
     Reload(Reselect),
+    Defer(Effect),
 }
 
 fn handle_key(
@@ -586,12 +599,8 @@ fn handle_key(
             screen.reset_images();
         }
         Effect::Checkout { name } => {
-            checkout(repo, app, &name, false, page);
-            let _ = sync.commands.send(SyncCommand::Rebaseline);
-        }
-        Effect::Confirmed(PendingAction::Checkout(name)) => {
-            checkout(repo, app, &name, true, page);
-            let _ = sync.commands.send(SyncCommand::Rebaseline);
+            app.say(format!("checking out {name}…"));
+            return Ok(Step::Defer(Effect::Checkout { name }));
         }
         Effect::Fetch => {
             app.sync_note = "fetching…".to_string();
@@ -603,24 +612,59 @@ fn handle_key(
         },
         Effect::Request(action) => ask_confirmation(repo, app, action),
         Effect::Confirmed(action) => {
+            app.say(match &action {
+                PendingAction::Reset { .. } => "resetting…".to_string(),
+                PendingAction::Rebase { onto } => format!("rebasing onto {}…", short(onto)),
+                PendingAction::Checkout(name) => format!("checking out {name}…"),
+            });
+            return Ok(Step::Defer(Effect::Confirmed(action)));
+        }
+        Effect::AbortRebase => {
+            app.say("aborting the rebase…");
+            return Ok(Step::Defer(Effect::AbortRebase));
+        }
+        _ => {}
+    }
+    Ok(Step::Continue)
+}
+
+fn run_deferred(
+    repo: &Repo,
+    app: &mut App,
+    sync: &SyncWorker,
+    effect: Effect,
+    page: usize,
+) -> Step {
+    let step = match effect {
+        Effect::Checkout { name } => {
+            checkout(repo, app, &name, false, page);
+            if app.confirm.is_some() {
+                app.status.clear();
+            }
+            Step::Continue
+        }
+        Effect::Confirmed(PendingAction::Checkout(name)) => {
+            checkout(repo, app, &name, true, page);
+            Step::Continue
+        }
+        Effect::Confirmed(action) => {
             match rewrite_history(repo, app, &action) {
                 Ok(message) => app.succeed(message),
                 Err(error) => app.fail(first_line(&format!("{error:#}"))),
             }
-            let _ = sync.commands.send(SyncCommand::Rebaseline);
-            return Ok(Step::Reload(Reselect::Head));
+            Step::Reload(Reselect::Head)
         }
         Effect::AbortRebase => {
             match abort_rebase(repo) {
                 Ok(()) => app.succeed("rebase aborted"),
                 Err(error) => app.fail(first_line(&format!("{error:#}"))),
             }
-            let _ = sync.commands.send(SyncCommand::Rebaseline);
-            return Ok(Step::Reload(Reselect::Head));
+            Step::Reload(Reselect::Head)
         }
-        _ => {}
-    }
-    Ok(Step::Continue)
+        _ => Step::Continue,
+    };
+    let _ = sync.commands.send(SyncCommand::Rebaseline);
+    step
 }
 
 impl Screen<'_> {
