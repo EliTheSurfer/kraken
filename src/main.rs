@@ -423,6 +423,7 @@ fn event_loop(
         }
 
         if dirty {
+            app.fit_to_page(page);
             app.fit_graph(page);
             if let Some(store) = avatars.as_mut() {
                 for commit in app.commits.iter().skip(app.offset).take(page) {

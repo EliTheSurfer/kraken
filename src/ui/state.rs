@@ -497,6 +497,14 @@ impl App {
         self.last_find = found;
     }
 
+    pub fn fit_to_page(&mut self, page: usize) {
+        if self.commits.is_empty() {
+            return;
+        }
+        self.selected = self.selected.min(self.commits.len() - 1);
+        self.keep_in_view(page.max(1));
+    }
+
     pub fn fit_graph(&mut self, visible: usize) {
         if self.graph_sized_by_hand {
             return;
@@ -1596,6 +1604,17 @@ mod tests {
         app.apply(Action::PickerClear, 10);
         let picker = app.picker.as_ref().expect("picker");
         assert_eq!((picker.filter.as_str(), picker.matches()), ("", 40));
+    }
+
+    #[test]
+    fn a_smaller_page_brings_the_selection_back_into_view() {
+        let mut app = app_with(60, vec![], "main");
+        for _ in 0..20 {
+            app.apply(Action::Down, 30);
+        }
+        assert_eq!((app.selected, app.offset), (20, 0));
+        app.fit_to_page(10);
+        assert_eq!((app.selected, app.offset), (20, 14));
     }
 
     #[test]

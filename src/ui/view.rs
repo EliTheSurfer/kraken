@@ -81,6 +81,7 @@ const SUCCESS: Color = Color::Rgb(122, 196, 80);
 const FAILURE: Color = Color::Rgb(236, 96, 96);
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const DROPDOWN_INDENT: u16 = 1;
+const FILE_GAP: &str = "  ";
 
 pub fn graph_columns(app: &App, main_width: u16) -> u16 {
     let lanes = u16::try_from(app.graph_lanes.max(1)).unwrap_or(u16::MAX);
@@ -656,23 +657,10 @@ fn draw_panel(frame: &mut Frame, app: &App, detail: Option<&Detail>, area: Rect)
         )));
         let room = (inner.height as usize).saturating_sub(lines.len()).max(1);
         let start = app.file_cursor.saturating_sub(room - 1);
+        let width = inner.width.saturating_sub(1) as usize;
         for (position, file) in detail.files.iter().enumerate().skip(start) {
             let highlighted = app.focus == Focus::Detail && position == app.file_cursor;
-            let path_style = if highlighted {
-                Style::default().fg(Color::White).bg(SELECTED)
-            } else {
-                Style::default().fg(PANEL_TEXT)
-            };
-            lines.push(Line::from(vec![
-                Span::styled(
-                    file.status.to_string(),
-                    Style::default()
-                        .fg(status_color(file.status))
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" "),
-                Span::styled(file.path.clone(), path_style),
-            ]));
+            lines.push(file_line(file.status, &file.path, width, highlighted));
         }
     }
     frame.render_widget(
@@ -683,6 +671,48 @@ fn draw_panel(frame: &mut Frame, app: &App, detail: Option<&Detail>, area: Rect)
             ..inner
         },
     );
+}
+
+fn file_line(status: char, path: &str, width: usize, highlighted: bool) -> Line<'static> {
+    let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let name_room = width.saturating_sub(2);
+    let name = truncate(name, name_room);
+    let directory_room = width.saturating_sub(2 + name.chars().count() + FILE_GAP.len());
+    let directory = truncate_start(directory, directory_room);
+    let name_style = if highlighted {
+        Style::default().fg(Color::White).bg(SELECTED)
+    } else {
+        Style::default().fg(PANEL_TEXT)
+    };
+    let mut spans = vec![
+        Span::styled(
+            status.to_string(),
+            Style::default()
+                .fg(status_color(status))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(name, name_style),
+    ];
+    if !directory.is_empty() {
+        spans.push(Span::styled(
+            format!("{FILE_GAP}{directory}"),
+            Style::default().fg(HEADER),
+        ));
+    }
+    Line::from(spans)
+}
+
+pub fn truncate_start(text: &str, room: usize) -> String {
+    let count = text.chars().count();
+    if count <= room {
+        return text.to_string();
+    }
+    if room == 0 {
+        return String::new();
+    }
+    let kept: String = text.chars().skip(count - (room - 1)).collect();
+    format!("…{kept}")
 }
 
 fn panel_block(app: &App) -> Block<'static> {
@@ -934,13 +964,13 @@ fn draw_status(frame: &mut Frame, app: &App, context: &ViewContext, area: Rect) 
     } else {
         ' '
     };
+    let count = match app.commits.len() {
+        1 => "1 commit".to_string(),
+        count => format!("{count} commits"),
+    };
     let text = format!(
-        " {spinner} {} · {} · {} commits{}{}  ",
-        context.repo_name,
-        head,
-        app.commits.len(),
-        loading,
-        sync,
+        " {spinner} {} · {} · {count}{}{}  ",
+        context.repo_name, head, loading, sync,
     );
     let tone = match app.status_tone {
         Tone::Info => PANEL_TEXT,
@@ -1202,8 +1232,20 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(screen.contains("2 modified"), "{screen}");
-        assert!(screen.contains("M src/main.rs"), "{screen}");
+        assert!(screen.contains("M main.rs  src"), "{screen}");
         assert!(screen.contains("Ada Lovelace"), "{screen}");
+    }
+
+    #[test]
+    fn long_file_paths_keep_one_line_and_shorten_their_folder_from_the_left() {
+        let line = file_line('M', "src/domain/composant/repository.test.ts", 30, false);
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.to_string())
+            .collect();
+        assert_eq!(text, "M repository.test.ts  …mposant");
+        assert_eq!(text.chars().count(), 30);
     }
 
     #[test]
@@ -1238,9 +1280,10 @@ mod tests {
         app.apply(Action::Down, 10);
         let buffer = render(&app, 160, Some(&detail()));
         let row = (0..buffer.area.height)
-            .find(|&y| line(&buffer, y).contains("A src/new.rs"))
+            .find(|&y| line(&buffer, y).contains("A new.rs"))
             .expect("file row");
-        let x = line(&buffer, row).find("src/new.rs").expect("path") as u16;
+        let text = line(&buffer, row);
+        let x = text[..text.find("new.rs").expect("path")].chars().count() as u16;
         assert_ne!(buffer[(x, row)].bg, Color::Reset);
     }
 
