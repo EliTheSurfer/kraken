@@ -40,6 +40,15 @@ use kraken::ui::view::{
     visible_rows,
 };
 
+const USAGE: &str = "kraken: a GitKraken-style git graph in the terminal
+
+Usage:
+  kraken            repository of the current directory
+  kraken <path>     another repository
+  kraken --text     force the Unicode graph, no images
+  kraken --version  print the version
+
+Press ? inside kraken to see every key.";
 const BATCH_SIZE: usize = 500;
 const SYNC_POLL: Duration = Duration::from_secs(2);
 const FETCH_INTERVAL: Duration = Duration::from_secs(60);
@@ -75,6 +84,14 @@ fn parse_options() -> Options {
     for argument in std::env::args().skip(1) {
         match argument.as_str() {
             "--text" => options.text_only = true,
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("kraken {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             path => options.path = PathBuf::from(path),
         }
     }
