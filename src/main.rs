@@ -340,6 +340,22 @@ fn event_loop(
                     fetching = false;
                     app.sync_note = format!("fetch failed: {error}")
                 }
+                SyncEvent::Pushing { force } => app.sync_note = format!("{}…", push_verb(force)),
+                SyncEvent::Pushed { force, error: None } => {
+                    app.succeed(format!(
+                        "{} {}",
+                        push_done(force),
+                        current_branch_label(&app)
+                    ));
+                    app.sync_note.clear();
+                }
+                SyncEvent::Pushed {
+                    force,
+                    error: Some(error),
+                } => {
+                    app.fail(format!("{} failed: {error}", push_verb(force)));
+                    app.sync_note.clear();
+                }
                 SyncEvent::Changed => {
                     begin_reload(
                         &repo,
@@ -629,12 +645,21 @@ fn handle_key(
             Ok(()) => app.succeed(format!("copied the {what}: {}", short_text(&text))),
             Err(error) => app.fail(format!("cannot copy: {error}")),
         },
+        Effect::Push => {
+            app.sync_note = format!("{}…", push_verb(false));
+            let _ = sync.commands.send(SyncCommand::Push { force: false });
+        }
+        Effect::Confirmed(PendingAction::ForcePush) => {
+            app.sync_note = format!("{}…", push_verb(true));
+            let _ = sync.commands.send(SyncCommand::Push { force: true });
+        }
         Effect::Request(action) => ask_confirmation(repo, app, action),
         Effect::Confirmed(action) => {
             app.say(match &action {
                 PendingAction::Reset { .. } => "resetting…".to_string(),
                 PendingAction::Rebase { onto } => format!("rebasing onto {}…", short(onto)),
                 PendingAction::Checkout(name) => format!("checking out {name}…"),
+                PendingAction::ForcePush => format!("{}…", push_verb(true)),
             });
             return Ok(Step::Defer(Effect::Confirmed(action)));
         }
@@ -751,6 +776,14 @@ fn current_branch_label(app: &App) -> String {
     }
 }
 
+fn push_verb(force: bool) -> &'static str {
+    if force { "force pushing" } else { "pushing" }
+}
+
+fn push_done(force: bool) -> &'static str {
+    if force { "force pushed" } else { "pushed" }
+}
+
 fn short(target: &str) -> String {
     let is_hash = target.len() == 40
         && target
@@ -780,6 +813,9 @@ fn ask_confirmation(repo: &Repo, app: &mut App, action: PendingAction) {
             }
         }
         PendingAction::Rebase { onto } => format!("Rebase {branch} onto {}?", short(onto)),
+        PendingAction::ForcePush => {
+            format!("Force push {branch}? It overwrites the remote branch (--force-with-lease).")
+        }
         PendingAction::Checkout(_) => return,
     };
     app.confirm = Some(Confirmation { message, action });
@@ -795,7 +831,7 @@ fn rewrite_history(repo: &Repo, app: &mut App, action: &PendingAction) -> Result
                 Ok("rebase stopped on conflicts".to_string())
             }
         },
-        PendingAction::Checkout(_) => Ok(String::new()),
+        PendingAction::Checkout(_) | PendingAction::ForcePush => Ok(String::new()),
     }
 }
 

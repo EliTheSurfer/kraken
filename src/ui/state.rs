@@ -56,6 +56,8 @@ pub enum Action {
     Rebase,
     AbortRebase,
     Fetch,
+    Push,
+    ForcePush,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,6 +73,7 @@ pub enum PendingAction {
     Checkout(String),
     Reset { mode: ResetMode, hash: String },
     Rebase { onto: String },
+    ForcePush,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,6 +95,7 @@ pub enum Effect {
     AbortRebase,
     Fetch,
     Copy { text: String, what: String },
+    Push,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -813,6 +817,12 @@ impl App {
             },
             Action::AbortRebase if self.rebasing => Effect::AbortRebase,
             Action::Fetch => Effect::Fetch,
+            Action::Push | Action::ForcePush if matches!(self.refs.head, Head::Detached(_)) => {
+                self.fail("HEAD is detached, there is no branch to push");
+                Effect::None
+            }
+            Action::Push => Effect::Push,
+            Action::ForcePush => Effect::Request(PendingAction::ForcePush),
             Action::OpenFinder => {
                 let mut items: Vec<Entry> = self.refs.refs.iter().map(ref_entry).collect();
                 items.extend(self.commits.iter().map(commit_entry));
@@ -1529,6 +1539,24 @@ mod tests {
                 onto: "feature".to_string()
             })
         );
+    }
+
+    #[test]
+    fn p_pushes_and_shift_p_asks_before_force_pushing() {
+        let mut app = app_with(2, vec![], "main");
+        assert_eq!(app.apply(Action::Push, 10), Effect::Push);
+        assert_eq!(
+            app.apply(Action::ForcePush, 10),
+            Effect::Request(PendingAction::ForcePush)
+        );
+    }
+
+    #[test]
+    fn a_detached_head_has_nothing_to_push() {
+        let mut app = app_with(2, vec![], "main");
+        app.refs.head = Head::Detached("c0".to_string());
+        assert_eq!(app.apply(Action::ForcePush, 10), Effect::None);
+        assert_eq!(app.status, "HEAD is detached, there is no branch to push");
     }
 
     #[test]

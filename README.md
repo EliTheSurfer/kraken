@@ -63,6 +63,8 @@ kraken --text     # force the Unicode graph, no images
 | `r` | rebase the current branch onto the selected commit (or its branch) |
 | `x` | abort a rebase in progress |
 | `f` | fetch now |
+| `p` | push the current branch |
+| `P` | force push the current branch (`--force-with-lease`, asks first) |
 | `d` | show or hide the detail panel |
 | `<` / `>` | narrow / widen the graph column |
 | `esc` / `backspace` | back: close the list, leave the panel |
@@ -138,12 +140,16 @@ an action, its message appears in the status bar.
 - When a rebase stops on conflicts, the status bar shows a red REBASING banner until the
   rebase ends. Resolve the conflicts and run `git rebase --continue` in your terminal, or
   press `x` in kraken to run `git rebase --abort`.
+- `p` runs `git push` in the background; a branch without an upstream is pushed with
+  `--set-upstream` to `remote.pushDefault`, `origin` or the only remote. `P` asks first, then
+  runs `git push --force-with-lease`, which refuses to overwrite commits you have not
+  fetched. Both never prompt, like the fetch, and the status bar shows the result.
 - After a reset or rebase kraken reloads the history and selects the new HEAD. A long
   rebase keeps kraken busy until git finishes.
 
 Everything else kraken does only reads the repository (`git log`, `git for-each-ref`,
 `git show`, `git rev-parse`, `git symbolic-ref`, `git remote get-url`, `git status`), apart
-from `git fetch`, which only updates remote-tracking branches.
+from `git fetch`, which only updates remote-tracking branches, and `git push` on `p` / `P`.
 
 ## Development
 

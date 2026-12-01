@@ -3,7 +3,7 @@ mod support;
 use std::time::{Duration, Instant};
 
 use kraken::git::{Repo, read_refs};
-use kraken::sync::{SyncCommand, SyncEvent, SyncWorker, fetch_all, signature};
+use kraken::sync::{SyncCommand, SyncEvent, SyncWorker, fetch_all, push, signature};
 use support::TestRepo;
 
 fn clone_of(upstream: &TestRepo) -> (tempfile::TempDir, Repo) {
@@ -88,4 +88,78 @@ fn worker_fetches_on_demand_and_the_new_branch_is_reported() {
     upstream.branch("pushed-later");
     worker.commands.send(SyncCommand::FetchNow).expect("send");
     assert!(wait_for(&worker, |event| *event == SyncEvent::Changed));
+}
+
+fn with_bare_origin(local: &TestRepo) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let status = std::process::Command::new("git")
+        .args(["init", "-q", "--bare", "-b", "main"])
+        .arg(dir.path())
+        .status()
+        .expect("init bare");
+    assert!(status.success());
+    local.git(&["remote", "add", "origin", &dir.path().to_string_lossy()]);
+    dir
+}
+
+fn remote_head(origin: &tempfile::TempDir) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(origin.path())
+        .args(["rev-parse", "main"])
+        .output()
+        .expect("rev-parse");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+#[test]
+fn the_first_push_sets_the_upstream() {
+    let local = TestRepo::new();
+    let head = local.commit("base");
+    let origin = with_bare_origin(&local);
+    let repo = Repo::discover(local.path()).expect("discover");
+    push(&repo, false).expect("push");
+    assert_eq!(remote_head(&origin), head);
+    assert_eq!(
+        local.git(&["rev-parse", "--abbrev-ref", "@{u}"]),
+        "origin/main"
+    );
+}
+
+#[test]
+fn a_rewritten_branch_needs_the_force_push() {
+    let local = TestRepo::new();
+    local.commit("base");
+    local.commit("pushed");
+    let origin = with_bare_origin(&local);
+    let repo = Repo::discover(local.path()).expect("discover");
+    push(&repo, false).expect("push");
+    local.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    let rewritten = local.commit("rewritten");
+    let rejected = push(&repo, false).expect_err("rejected");
+    assert!(format!("{rejected}").contains("rejected"), "{rejected}");
+    push(&repo, true).expect("force push");
+    assert_eq!(remote_head(&origin), rewritten);
+}
+
+#[test]
+fn worker_pushes_on_demand() {
+    let local = TestRepo::new();
+    let head = local.commit("base");
+    let origin = with_bare_origin(&local);
+    let worker = SyncWorker::start(
+        local.path().to_path_buf(),
+        Duration::from_millis(100),
+        Duration::from_secs(3600),
+    );
+    worker
+        .commands
+        .send(SyncCommand::Push { force: false })
+        .expect("send");
+    assert!(wait_for(&worker, |event| *event
+        == SyncEvent::Pushed {
+            force: false,
+            error: None
+        }));
+    assert_eq!(remote_head(&origin), head);
 }

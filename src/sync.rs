@@ -12,20 +12,70 @@ use crate::git::Repo;
 pub enum SyncEvent {
     Fetching,
     Fetched { error: Option<String> },
+    Pushing { force: bool },
+    Pushed { force: bool, error: Option<String> },
     Changed,
 }
 
 pub enum SyncCommand {
     FetchNow,
+    Push { force: bool },
     Rebaseline,
 }
 
 pub fn fetch_all(repo: &Repo) -> Result<()> {
+    run_remote(
+        repo,
+        &["fetch", "--all", "--prune", "--quiet"],
+        "git fetch failed",
+    )
+}
+
+pub fn push(repo: &Repo, force: bool) -> Result<()> {
+    let Ok(branch) = repo.run(&["symbolic-ref", "--short", "-q", "HEAD"]) else {
+        bail!("HEAD is detached, there is no branch to push");
+    };
+    let branch = branch.trim().to_string();
+    let mut args = vec!["push".to_string(), "--quiet".to_string()];
+    if force {
+        args.push("--force-with-lease".to_string());
+    }
+    let has_upstream = repo
+        .run(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+        .is_ok();
+    if !has_upstream {
+        args.extend(["--set-upstream".to_string(), push_remote(repo)?, branch]);
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_remote(repo, &args, "git push failed")
+}
+
+fn push_remote(repo: &Repo) -> Result<String> {
+    if let Ok(remote) = repo.run(&["config", "--get", "remote.pushDefault"]) {
+        return Ok(remote.trim().to_string());
+    }
+    let remotes = repo.run(&["remote"])?;
+    let names: Vec<&str> = remotes
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    match names
+        .iter()
+        .find(|name| **name == "origin")
+        .or(names.first())
+    {
+        Some(name) => Ok(name.to_string()),
+        None => bail!("no remote to push to"),
+    }
+}
+
+fn run_remote(repo: &Repo, args: &[&str], fallback: &str) -> Result<()> {
     let ssh = repo
         .run(&["config", "--get", "core.sshCommand"])
         .map(|command| command.trim().to_string())
         .unwrap_or_else(|_| "ssh".to_string());
-    let output = crate::git::command(&repo.root, &["fetch", "--all", "--prune", "--quiet"])
+    let output = crate::git::command(&repo.root, args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_SSH_COMMAND", format!("{ssh} -o BatchMode=yes"))
         .stdin(Stdio::null())
@@ -33,14 +83,30 @@ pub fn fetch_all(repo: &Repo) -> Result<()> {
     if output.status.success() {
         return Ok(());
     }
-    let message = String::from_utf8_lossy(&output.stderr);
     bail!(
         "{}",
-        message
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("git fetch failed")
+        error_line(&String::from_utf8_lossy(&output.stderr), fallback)
     )
+}
+
+pub fn error_line(stderr: &str, fallback: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let line = lines
+        .iter()
+        .find(|line| line.starts_with('!'))
+        .or_else(|| {
+            lines
+                .iter()
+                .find(|line| line.starts_with("error:") || line.starts_with("fatal:"))
+        })
+        .or(lines.first())
+        .copied()
+        .unwrap_or(fallback);
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub fn signature(repo: &Repo) -> String {
@@ -74,6 +140,19 @@ impl SyncWorker {
             loop {
                 let fetch_now = match command_receiver.recv_timeout(poll) {
                     Ok(SyncCommand::FetchNow) => true,
+                    Ok(SyncCommand::Push { force }) => {
+                        if event_sender.send(SyncEvent::Pushing { force }).is_err() {
+                            return;
+                        }
+                        let error = push(&repo, force).err().map(|error| format!("{error:#}"));
+                        if event_sender
+                            .send(SyncEvent::Pushed { force, error })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        false
+                    }
                     Ok(SyncCommand::Rebaseline) => {
                         baseline = signature(&repo);
                         continue;
@@ -115,5 +194,21 @@ mod tests {
         assert!(fetch_due(None, now, minute));
         assert!(!fetch_due(Some(now - Duration::from_secs(30)), now, minute));
         assert!(fetch_due(Some(now - Duration::from_secs(61)), now, minute));
+    }
+
+    #[test]
+    fn a_rejected_push_reports_the_rejection_line() {
+        let stderr = "To github.com:owner/repo.git\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs to 'github.com:owner/repo.git'\n";
+        assert_eq!(
+            error_line(stderr, "git push failed"),
+            "! [rejected] main -> main (fetch first)"
+        );
+    }
+
+    #[test]
+    fn a_fatal_error_is_reported_before_the_hints() {
+        let stderr = "fatal: unable to access remote\nhint: check your network\n";
+        assert_eq!(error_line(stderr, "x"), "fatal: unable to access remote");
+        assert_eq!(error_line("", "git push failed"), "git push failed");
     }
 }

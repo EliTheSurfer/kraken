@@ -49,6 +49,8 @@ pub fn action_for(key: KeyEvent, mode: InputMode) -> Option<Action> {
         KeyCode::Char('r') => Some(Action::Rebase),
         KeyCode::Char('x') => Some(Action::AbortRebase),
         KeyCode::Char('f') => Some(Action::Fetch),
+        KeyCode::Char('p') => Some(Action::Push),
+        KeyCode::Char('P') => Some(Action::ForcePush),
         KeyCode::Enter => Some(Action::Open),
         KeyCode::Esc | KeyCode::Backspace => Some(Action::Back),
         KeyCode::Char('y') => Some(Action::CopyHash),
@@ -236,6 +238,18 @@ mod tests {
         assert_eq!(
             action_for(key(KeyCode::Char('f')), InputMode::Normal),
             Some(Action::Fetch)
+        );
+    }
+
+    #[test]
+    fn p_pushes_and_shift_p_force_pushes() {
+        assert_eq!(
+            action_for(key(KeyCode::Char('p')), InputMode::Normal),
+            Some(Action::Push)
+        );
+        assert_eq!(
+            action_for(key(KeyCode::Char('P')), InputMode::Normal),
+            Some(Action::ForcePush)
         );
     }
 

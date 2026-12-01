@@ -801,6 +801,7 @@ pub fn hints(app: &App) -> Vec<Hint> {
         ("R", "reset"),
         ("r", "rebase"),
         ("f", "fetch"),
+        ("p/P", "push"),
         ("q", "quit"),
         HELP_HINT,
     ]);
@@ -870,6 +871,14 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             (
                 "f",
                 "fetch now (kraken also fetches every minute and follows outside changes)",
+            ),
+            (
+                "p",
+                "push the current branch (sets the upstream on the first push)",
+            ),
+            (
+                "P",
+                "force push the current branch with --force-with-lease (asks first)",
             ),
             ("tab", "focus the detail panel"),
             ("d", "show / hide the detail panel"),
