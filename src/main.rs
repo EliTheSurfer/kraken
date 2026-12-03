@@ -9,7 +9,8 @@ use anyhow::Result;
 use image::DynamicImage;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
-    self, Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, KeyboardEnhancementFlags,
+    MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
@@ -35,10 +36,10 @@ use kraken::render::pixels::Geometry;
 use kraken::render::tiles::{Avatars, GraphImages, History};
 use kraken::sync::{SyncCommand, SyncEvent, SyncWorker};
 use kraken::ui::keys::{InputMode, action_for};
-use kraken::ui::state::{App, Confirmation, Effect, PendingAction, Reselect, Tone};
+use kraken::ui::state::{Action, App, Confirmation, Effect, Focus, PendingAction, Reselect, Tone};
 use kraken::ui::view::{
-    GraphWidget, LABEL_INK, LOGO_CELLS, RefLogos, ViewContext, draw, graph_area, panel_fits,
-    visible_rows,
+    GraphWidget, LABEL_INK, LOGO_CELLS, RefLogos, ViewContext, draw, graph_area, help_max_scroll,
+    in_panel, page_rows, panel_fits, row_at, visible_rows,
 };
 
 const USAGE: &str = "kraken: a GitKraken-style git graph in the terminal
@@ -54,6 +55,7 @@ const BATCH_SIZE: usize = 500;
 const SYNC_POLL: Duration = Duration::from_secs(2);
 const FETCH_INTERVAL: Duration = Duration::from_secs(60);
 const TALL_ROW_LINES: u16 = 2;
+const WHEEL_STEP: usize = 3;
 const BUSY_POLL: Duration = Duration::from_millis(16);
 const IDLE_POLL: Duration = Duration::from_millis(100);
 const PREFETCH_STEPS: [isize; 6] = [1, -1, 2, 3, -2, 4];
@@ -164,13 +166,18 @@ fn open_terminal() -> DefaultTerminal {
     let terminal = ratatui::init();
     let _ = execute!(
         std::io::stdout(),
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
+        EnableMouseCapture
     );
     terminal
 }
 
 fn close_terminal() {
-    let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+    let _ = execute!(
+        std::io::stdout(),
+        DisableMouseCapture,
+        PopKeyboardEnhancementFlags
+    );
     ratatui::restore();
 }
 
@@ -274,8 +281,50 @@ struct Screen<'a> {
     repo_name: &'a str,
 }
 
-fn page_for(height: u16, row_lines: u16) -> usize {
-    (height.saturating_sub(3) / row_lines.max(1)) as usize
+fn page_for(app: &App, size: Size) -> usize {
+    page_rows(app, full_area(size))
+}
+
+fn full_area(size: Size) -> ratatui::layout::Rect {
+    ratatui::layout::Rect::new(0, 0, size.width, size.height)
+}
+
+fn handle_mouse(app: &mut App, mouse: MouseEvent, size: Size) -> bool {
+    if app.confirm.is_some() {
+        return false;
+    }
+    let full = full_area(size);
+    let page = page_for(app, size);
+    let (column, row) = (mouse.column, mouse.row);
+    let lists = app.picker.is_some() || app.help_open || app.focus == Focus::Detail;
+    let wheel = match mouse.kind {
+        MouseEventKind::ScrollDown if lists => Some(Action::Down),
+        MouseEventKind::ScrollUp if lists => Some(Action::Up),
+        MouseEventKind::ScrollDown => Some(Action::ScrollDown),
+        MouseEventKind::ScrollUp => Some(Action::ScrollUp),
+        _ => None,
+    };
+    if let Some(action) = wheel {
+        for _ in 0..WHEEL_STEP {
+            app.apply(action.clone(), page);
+        }
+        return true;
+    }
+    if mouse.kind != MouseEventKind::Down(MouseButton::Left)
+        || app.picker.is_some()
+        || app.help_open
+    {
+        return false;
+    }
+    if let Some(index) = row_at(app, full, column, row) {
+        app.click(index, page);
+        return true;
+    }
+    if app.focus != Focus::Detail && in_panel(app, full, column, row) {
+        app.apply(Action::FocusNext, page);
+        return true;
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -324,7 +373,7 @@ fn event_loop(
 
     let outcome = loop {
         let size = terminal.size()?;
-        let page = page_for(size.height, app.row_lines);
+        let page = page_for(&app, size);
         app.panel_visible = panel_fits(size.width);
         for event in sync.events.try_iter() {
             dirty = true;
@@ -455,6 +504,9 @@ fn event_loop(
         }
 
         if dirty {
+            let size = terminal.size()?;
+            app.help_scroll = app.help_scroll.min(help_max_scroll(full_area(size)));
+            let page = page_for(&app, size);
             app.fit_to_page(page);
             app.fit_graph(page);
             if let Some(store) = avatars.as_mut() {
@@ -477,11 +529,14 @@ fn event_loop(
         let mut deferred = None;
         loop {
             let event = event::read()?;
-            dirty = true;
+            match &event {
+                Event::Mouse(mouse) => dirty |= handle_mouse(&mut app, *mouse, terminal.size()?),
+                _ => dirty = true,
+            }
             if let Event::Key(key) = event
                 && key.kind == KeyEventKind::Press
             {
-                let page = page_for(terminal.size()?.height, app.row_lines);
+                let page = page_for(&app, terminal.size()?);
                 let step = handle_key(terminal, &repo, &mut app, &mut screen, &sync, key, page)?;
                 match step {
                     Step::Quit => {
@@ -507,7 +562,7 @@ fn event_loop(
         }
         if let Some(effect) = deferred.take() {
             render(terminal, &app, &mut screen, &details, &avatar_images)?;
-            let page = page_for(terminal.size()?.height, app.row_lines);
+            let page = page_for(&app, terminal.size()?);
             let mut redraw = |app: &App| {
                 let _ = render(terminal, app, &mut screen, &details, &avatar_images);
             };

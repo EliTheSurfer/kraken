@@ -376,9 +376,8 @@ impl App {
         self.row_lines.max(1)
     }
 
-    pub fn hidden_refs(&self, index: usize) -> usize {
+    pub fn hidden_refs(&self, index: usize, room: usize) -> usize {
         let badges = ref_badges(&self.refs_at(index)).len();
-        let room = usize::from(self.row_height());
         if badges <= room {
             return 0;
         }
@@ -908,7 +907,7 @@ impl App {
             }
             Action::Open => self.review(),
             Action::FocusNext => {
-                if self.show_detail && self.panel_visible {
+                if self.show_detail || !self.panel_visible {
                     self.focus = Focus::Detail;
                 }
                 Effect::None
@@ -1020,6 +1019,14 @@ impl App {
     fn jump_to(&mut self, hash: String, page: usize) -> Effect {
         self.pending = Some(Pending::Hash(hash));
         self.resolve_pending(page)
+    }
+
+    pub fn click(&mut self, index: usize, page: usize) -> Effect {
+        if index == self.selected {
+            return self.apply(Action::FocusNext, page);
+        }
+        self.focus = Focus::Graph;
+        self.select(index, page)
     }
 
     fn select(&mut self, index: usize, page: usize) -> Effect {
@@ -1247,7 +1254,7 @@ mod tests {
         );
         app.row_lines = 2;
         assert_eq!(app.row_height(), 2);
-        assert_eq!((app.hidden_refs(0), app.hidden_refs(1)), (2, 0));
+        assert_eq!((app.hidden_refs(0, 2), app.hidden_refs(1, 2)), (2, 0));
     }
 
     fn remote(name: &str, target: &str) -> Ref {

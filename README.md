@@ -79,7 +79,24 @@ The bottom line lists the keys available in the current context, most useful fir
 `? help` when the terminal is narrow. The selection keeps three commits of context above and
 below it, and jumps (`/`, `b`, `h`, `n`) center their target when it is off screen.
 
-The detail panel is shown when the terminal is at least 120 columns wide.
+The detail panel sits on the right when the terminal is at least 120 columns wide.
+
+## Phones and small terminals
+
+kraken adapts to the terminal size, so it stays usable from a phone over SSH or Moshi:
+
+- Under 80 columns the branch column folds away: each commit shows its first branch or tag
+  inline, before the subject, with `+N` and the dropdown for the others.
+- Below 120 columns, on a tall terminal (portrait), a summary of the selected commit and its
+  changed files sits under the graph. On a short one (landscape) it stays hidden.
+- `tab` opens the full commit detail over the whole screen; `esc` brings the graph back.
+- The help stacks each description under its key, lists use the whole screen, and the
+  status bar gives its room to the latest message.
+
+Touch and mouse work too: swipe or scroll to move through the history, tap a commit to
+select it and tap it again to open its detail. In the detail panel and in lists, scrolling
+moves the cursor. Hold the terminal's selection modifier (often `shift`, or `option` on
+macOS) to select text while kraken captures the mouse.
 
 After a git operation you start (check out, reset, rebase, fetch with `f`, push), the
 detail panel shows its console: each git command and what it prints, as it runs. The

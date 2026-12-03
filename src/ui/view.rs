@@ -9,7 +9,7 @@ use ratatui_image::protocol::Protocol;
 
 use super::finder::EntryKind;
 use super::state::{App, Console, Focus, PickerPurpose, Tone};
-use crate::git::{Detail, Head, Ref, RefBadge, RefKind, ref_badges};
+use crate::git::{Commit, Detail, Head, Ref, RefBadge, RefKind, ref_badges};
 use crate::render::kitty::place_row;
 use crate::render::palette::rgb;
 use crate::render::text::{render_continuation, render_row};
@@ -83,16 +83,27 @@ const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '�
 const DROPDOWN_INDENT: u16 = 1;
 const FILE_GAP: &str = "  ";
 const CONFIRM_MIN_WIDTH: u16 = 30;
+pub const COMPACT_WIDTH: u16 = 80;
+const COMPACT_GRAPH_MAX_SHARE: f32 = 0.3;
+const INLINE_REF_SHARE: f32 = 0.45;
 
 pub fn graph_columns(app: &App, main_width: u16) -> u16 {
     let lanes = u16::try_from(app.graph_lanes.max(1)).unwrap_or(u16::MAX);
     let lane_cells = app.lane_cells.max(1);
-    let cap = ((main_width as f32 * GRAPH_MAX_SHARE) as u16 / lane_cells).max(1);
+    let share = if compact(main_width) {
+        COMPACT_GRAPH_MAX_SHARE
+    } else {
+        GRAPH_MAX_SHARE
+    };
+    let cap = ((main_width as f32 * share) as u16 / lane_cells).max(1);
     let min_width = (main_width as f32 * GRAPH_MIN_SHARE) as u16;
     (lanes.min(cap) * lane_cells).max(min_width)
 }
 
 pub fn ref_column(app: &App, main_width: u16) -> u16 {
+    if compact(main_width) {
+        return 0;
+    }
     let longest = app
         .refs
         .refs
@@ -107,28 +118,71 @@ pub fn ref_column(app: &App, main_width: u16) -> u16 {
         .clamp(REF_COLUMN_MIN, cap)
 }
 
-pub fn areas(app: &App, full: Rect) -> (Rect, Rect, Option<Rect>, Rect) {
+pub fn compact(width: u16) -> bool {
+    width < COMPACT_WIDTH
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PanelPlace {
+    Side,
+    Bottom,
+    Full,
+}
+
+pub struct Areas {
+    pub header: Rect,
+    pub main: Rect,
+    pub panel: Option<(Rect, PanelPlace)>,
+    pub status: Rect,
+}
+
+pub fn panel_place(app: &App, width: u16, body_height: u16) -> Option<PanelPlace> {
+    if panel_fits(width) {
+        return app.show_detail.then_some(PanelPlace::Side);
+    }
+    if app.focus == Focus::Detail {
+        return Some(PanelPlace::Full);
+    }
+    (app.show_detail && body_height >= STACKED_MIN_HEIGHT).then_some(PanelPlace::Bottom)
+}
+
+pub fn areas(app: &App, full: Rect) -> Areas {
     let [header, body, status] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(0),
         Constraint::Length(2),
     ])
     .areas(full);
-    let show_panel = app.show_detail && panel_fits(full.width);
-    let (main, panel) = if show_panel {
-        let [main, panel] = Layout::horizontal([
-            Constraint::Percentage(100 - PANEL_SHARE),
-            Constraint::Percentage(PANEL_SHARE),
-        ])
-        .areas(body);
-        (main, Some(panel))
-    } else {
-        (body, None)
+    let (main, panel) = match panel_place(app, full.width, body.height) {
+        None => (body, None),
+        Some(PanelPlace::Side) => {
+            let [main, panel] = Layout::horizontal([
+                Constraint::Percentage(100 - PANEL_SHARE),
+                Constraint::Percentage(PANEL_SHARE),
+            ])
+            .areas(body);
+            (main, Some((panel, PanelPlace::Side)))
+        }
+        Some(PanelPlace::Bottom) => {
+            let height = (body.height / BOTTOM_PANEL_DIVISOR).max(BOTTOM_PANEL_MIN);
+            let [main, panel] =
+                Layout::vertical([Constraint::Min(0), Constraint::Length(height)]).areas(body);
+            (main, Some((panel, PanelPlace::Bottom)))
+        }
+        Some(PanelPlace::Full) => (Rect { height: 0, ..body }, Some((body, PanelPlace::Full))),
     };
-    (header, main, panel, status)
+    Areas {
+        header,
+        main,
+        panel,
+        status,
+    }
 }
 
 const PANEL_SHARE: u16 = 25;
+const STACKED_MIN_HEIGHT: u16 = 24;
+const BOTTOM_PANEL_DIVISOR: u16 = 3;
+const BOTTOM_PANEL_MIN: u16 = 8;
 
 pub fn panel_fits(width: u16) -> bool {
     width >= DETAIL_MIN_WIDTH
@@ -139,8 +193,33 @@ pub fn visible_rows(app: &App, height: u16) -> usize {
     fitting.min(app.commits.len().saturating_sub(app.offset))
 }
 
+pub fn page_rows(app: &App, full: Rect) -> usize {
+    let layout = areas(app, full);
+    let height = match layout.panel {
+        Some((panel, PanelPlace::Full)) => panel.height,
+        _ => layout.main.height,
+    };
+    usize::from(height / app.row_height())
+}
+
+pub fn row_at(app: &App, full: Rect, column: u16, row: u16) -> Option<usize> {
+    let main = areas(app, full).main;
+    let inside = column >= main.x && column < main.right() && row >= main.y && row < main.bottom();
+    if !inside {
+        return None;
+    }
+    let index = app.offset + usize::from((row - main.y) / app.row_height());
+    (index < app.commits.len()).then_some(index)
+}
+
+pub fn in_panel(app: &App, full: Rect, column: u16, row: u16) -> bool {
+    areas(app, full).panel.is_some_and(|(panel, _)| {
+        column >= panel.x && column < panel.right() && row >= panel.y && row < panel.bottom()
+    })
+}
+
 pub fn graph_area(app: &App, full: Rect) -> Rect {
-    let (_, main, _, _) = areas(app, full);
+    let main = areas(app, full).main;
     let width = graph_columns(app, main.width);
     Rect {
         x: main.x + ref_column(app, main.width),
@@ -151,7 +230,12 @@ pub fn graph_area(app: &App, full: Rect) -> Rect {
 }
 
 pub fn draw(frame: &mut Frame, app: &App, context: &ViewContext) {
-    let (header, main, panel, status) = areas(app, frame.area());
+    let Areas {
+        header,
+        main,
+        panel,
+        status,
+    } = areas(app, frame.area());
     let graph_width = graph_columns(app, main.width).max(GRAPH_TITLE_WIDTH);
     let [refs_area, graph, message_area, date_area] = Layout::horizontal([
         Constraint::Length(ref_column(app, main.width)),
@@ -160,7 +244,9 @@ pub fn draw(frame: &mut Frame, app: &App, context: &ViewContext) {
         Constraint::Length(DATE_COLUMN),
     ])
     .areas(main);
-    draw_header(frame, header, [refs_area, graph, message_area, date_area]);
+    if main.height > 0 {
+        draw_header(frame, header, [refs_area, graph, message_area, date_area]);
+    }
     draw_rows(
         frame,
         app,
@@ -168,8 +254,8 @@ pub fn draw(frame: &mut Frame, app: &App, context: &ViewContext) {
         main,
         [refs_area, graph, message_area, date_area],
     );
-    if let Some(panel) = panel {
-        draw_panel(frame, app, context.detail, panel);
+    if let Some((panel, place)) = panel {
+        draw_panel(frame, app, context.detail, panel, place);
     }
     draw_status(
         frame,
@@ -204,11 +290,14 @@ fn draw_confirmation(frame: &mut Frame, message: &str, full: Rect) {
     let width = (message.chars().count() as u16 + 6)
         .max(CONFIRM_MIN_WIDTH)
         .min(full.width);
+    let text_width = usize::from(width.saturating_sub(2)).max(1);
+    let message_lines = (message.chars().count() + 1).div_ceil(text_width) as u16;
+    let height = (message_lines + 3).min(full.height);
     let area = Rect {
         x: full.x + (full.width - width) / 2,
-        y: full.y + full.height.saturating_sub(5) / 2,
+        y: full.y + full.height.saturating_sub(height) / 2,
         width,
-        height: 5.min(full.height),
+        height,
     };
     frame.render_widget(Clear, area);
     let block = Block::default()
@@ -229,9 +318,14 @@ fn draw_confirmation(frame: &mut Frame, message: &str, full: Rect) {
 
 fn draw_header(frame: &mut Frame, header: Rect, columns: [Rect; 4]) {
     let style = Style::default().fg(HEADER).add_modifier(Modifier::BOLD);
+    let message_title = if columns[0].width == 0 {
+        "BRANCH · MESSAGE"
+    } else {
+        "COMMIT MESSAGE"
+    };
     for (column, title) in columns
         .iter()
-        .zip(["BRANCH / TAG", "GRAPH", "COMMIT MESSAGE", "DATE"])
+        .zip(["BRANCH / TAG", "GRAPH", message_title, "DATE"])
     {
         let area = Rect {
             y: header.y,
@@ -277,18 +371,29 @@ fn draw_rows(frame: &mut Frame, app: &App, context: &ViewContext, main: Rect, co
         });
         let color_index = app.rows[index].color;
         let lane_color = lane_color(color_index);
-        for (line_offset, label) in ref_lines(
-            app,
-            index,
-            height as usize,
-            refs_area.width as usize,
-            color_index,
-            context,
-        )
-        .into_iter()
-        .enumerate()
+        let inline = refs_area.width == 0;
+        let (label_room, label_lines) = if inline {
+            (inline_ref_width(message_area), 1)
+        } else {
+            (refs_area.width as usize, height as usize)
+        };
+        let mut message_indent = 0;
+        for (line_offset, label) in
+            ref_lines(app, index, label_lines, label_room, color_index, context)
+                .into_iter()
+                .enumerate()
         {
-            let label_area = cell(refs_area, y + line_offset as u16);
+            let label_area = if inline {
+                let width = u16::try_from(label.line.width()).unwrap_or(u16::MAX);
+                message_indent = width + 1;
+                Rect {
+                    x: message_area.x + 1,
+                    width: width.min(message_area.width.saturating_sub(1)),
+                    ..cell(message_area, y)
+                }
+            } else {
+                cell(refs_area, y + line_offset as u16)
+            };
             frame.render_widget(Paragraph::new(label.line), label_area);
             draw_logos(frame, context, &label.marks, color_index, label_area);
         }
@@ -329,15 +434,21 @@ fn draw_rows(frame: &mut Frame, app: &App, context: &ViewContext, main: Rect, co
         } else {
             row_style.fg(PANEL_TEXT)
         };
+        let subject_area = Rect {
+            x: message_area.x + message_indent,
+            width: message_area.width.saturating_sub(message_indent),
+            ..cell(message_area, y)
+        };
         frame.render_widget(
             Paragraph::new(Span::styled(format!(" {}", commit.subject), message_style)),
-            cell(message_area, y),
+            subject_area,
         );
         frame.render_widget(
             Paragraph::new(Span::styled(
                 short_date(commit.author.time),
                 row_style.fg(HEADER),
-            )),
+            ))
+            .right_aligned(),
             cell(date_area, y),
         );
         if tall {
@@ -351,12 +462,34 @@ fn draw_rows(frame: &mut Frame, app: &App, context: &ViewContext, main: Rect, co
                 Paragraph::new(Span::styled(
                     short_time(commit.author.time),
                     row_style.fg(HEADER),
-                )),
+                ))
+                .right_aligned(),
                 cell(date_area, y + 1),
             );
         }
     }
-    draw_ref_dropdown(frame, app, context, main, refs_area, visible);
+    let dropdown_column = if refs_area.width == 0 {
+        Rect {
+            x: message_area.x + 1,
+            width: u16::try_from(inline_ref_width(message_area)).unwrap_or(0),
+            ..message_area
+        }
+    } else {
+        refs_area
+    };
+    draw_ref_dropdown(frame, app, context, main, dropdown_column, visible);
+}
+
+fn inline_ref_width(message_area: Rect) -> usize {
+    (message_area.width as f32 * INLINE_REF_SHARE) as usize
+}
+
+fn ref_room(refs_area: Rect, row_height: u16) -> usize {
+    if refs_area.width == 0 {
+        1
+    } else {
+        usize::from(row_height)
+    }
 }
 
 fn draw_ref_dropdown(
@@ -367,7 +500,7 @@ fn draw_ref_dropdown(
     refs_area: Rect,
     visible: usize,
 ) {
-    let hidden = app.hidden_refs(app.selected);
+    let hidden = app.hidden_refs(app.selected, ref_room(refs_area, app.row_height()));
     let on_screen = app.selected >= app.offset && app.selected < app.offset + visible;
     if hidden == 0 || !on_screen {
         return;
@@ -626,8 +759,14 @@ fn draw_console(frame: &mut Frame, console: &Console, area: Rect) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
-fn draw_panel(frame: &mut Frame, app: &App, detail: Option<&Detail>, area: Rect) {
-    let block = panel_block(app);
+fn draw_panel(
+    frame: &mut Frame,
+    app: &App,
+    detail: Option<&Detail>,
+    area: Rect,
+    place: PanelPlace,
+) {
+    let block = panel_block(app, place);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if let Some(console) = &app.console {
@@ -637,6 +776,62 @@ fn draw_panel(frame: &mut Frame, app: &App, detail: Option<&Detail>, area: Rect)
     let Some(commit) = app.commits.get(app.selected) else {
         return;
     };
+    let mut lines = if place == PanelPlace::Bottom {
+        summary_lines(commit, detail)
+    } else {
+        full_lines(commit, detail)
+    };
+    if let Some(detail) = detail {
+        lines.push(Line::from(Span::styled(
+            format!("{} modified", detail.files.len()),
+            Style::default().fg(Color::Rgb(232, 200, 72)),
+        )));
+        let room = (inner.height as usize).saturating_sub(lines.len()).max(1);
+        let start = app.file_cursor.saturating_sub(room - 1);
+        let width = inner.width.saturating_sub(1) as usize;
+        for (position, file) in detail.files.iter().enumerate().skip(start) {
+            let highlighted = app.focus == Focus::Detail && position == app.file_cursor;
+            lines.push(file_line(file.status, &file.path, width, highlighted));
+        }
+    }
+    let wrap = if place == PanelPlace::Bottom {
+        Paragraph::new(lines)
+    } else {
+        Paragraph::new(lines).wrap(Wrap { trim: false })
+    };
+    frame.render_widget(
+        wrap,
+        Rect {
+            x: inner.x + 1,
+            width: inner.width.saturating_sub(1),
+            ..inner
+        },
+    );
+}
+
+fn summary_lines(commit: &Commit, detail: Option<&Detail>) -> Vec<Line<'static>> {
+    let subject = detail
+        .and_then(|detail| detail.message.lines().next().map(str::to_string))
+        .unwrap_or_else(|| commit.subject.clone());
+    let hash: String = commit.hash.chars().take(7).collect();
+    vec![
+        Line::from(Span::styled(
+            subject,
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(vec![
+            Span::styled(commit.author.name.clone(), Style::default().fg(PANEL_TEXT)),
+            Span::styled(
+                format!(" · {} · {hash}", long_date(commit.author.time)),
+                Style::default().fg(HEADER),
+            ),
+        ]),
+    ]
+}
+
+fn full_lines(commit: &Commit, detail: Option<&Detail>) -> Vec<Line<'static>> {
     let mut lines = vec![Line::from(Span::styled(
         format!("commit {}", &commit.hash[..commit.hash.len().min(10)]),
         Style::default().fg(HEADER),
@@ -688,27 +883,7 @@ fn draw_panel(frame: &mut Frame, app: &App, detail: Option<&Detail>, area: Rect)
         Style::default().fg(HEADER),
     )));
     lines.push(Line::default());
-    if let Some(detail) = detail {
-        lines.push(Line::from(Span::styled(
-            format!("{} modified", detail.files.len()),
-            Style::default().fg(Color::Rgb(232, 200, 72)),
-        )));
-        let room = (inner.height as usize).saturating_sub(lines.len()).max(1);
-        let start = app.file_cursor.saturating_sub(room - 1);
-        let width = inner.width.saturating_sub(1) as usize;
-        for (position, file) in detail.files.iter().enumerate().skip(start) {
-            let highlighted = app.focus == Focus::Detail && position == app.file_cursor;
-            lines.push(file_line(file.status, &file.path, width, highlighted));
-        }
-    }
-    frame.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }),
-        Rect {
-            x: inner.x + 1,
-            width: inner.width.saturating_sub(1),
-            ..inner
-        },
-    );
+    lines
 }
 
 fn file_line(status: char, path: &str, width: usize, highlighted: bool) -> Line<'static> {
@@ -753,14 +928,19 @@ pub fn truncate_start(text: &str, room: usize) -> String {
     format!("…{kept}")
 }
 
-fn panel_block(app: &App) -> Block<'static> {
+fn panel_block(app: &App, place: PanelPlace) -> Block<'static> {
     let border = if app.focus == Focus::Detail {
         Color::Rgb(100, 140, 230)
     } else {
         Color::Rgb(60, 64, 80)
     };
+    let borders = if place == PanelPlace::Side {
+        Borders::LEFT
+    } else {
+        Borders::TOP
+    };
     Block::default()
-        .borders(Borders::LEFT)
+        .borders(borders)
         .border_style(Style::default().fg(border))
 }
 
@@ -777,6 +957,7 @@ type Hint = (&'static str, &'static str);
 
 const HELP_HINT: Hint = ("?", "help");
 const HELP_WIDTH: u16 = 108;
+const HELP_INDENT: usize = 6;
 const HINT_GAP: &str = "  ";
 
 pub fn hints(app: &App) -> Vec<Hint> {
@@ -812,9 +993,9 @@ pub fn hints(app: &App) -> Vec<Hint> {
     if app.focus == Focus::Detail {
         return vec![
             ("j/k", "files"),
+            ("esc", "back to graph"),
             ("enter", "review in tuicr"),
             ("y", "copy hash"),
-            ("tab/esc", "back to graph"),
             HELP_HINT,
         ];
     }
@@ -825,10 +1006,10 @@ pub fn hints(app: &App) -> Vec<Hint> {
     graph.extend([
         ("j/k", "move"),
         ("/", "find"),
+        ("tab", "detail"),
         ("b", "branches"),
         ("space", "check out"),
         ("enter", "review"),
-        ("tab", "files"),
         ("y", "copy hash"),
         ("]/[", "next ref"),
         ("h", "HEAD"),
@@ -951,23 +1132,9 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
-fn draw_help(frame: &mut Frame, full: Rect, scroll: usize) {
-    let rows: u16 = HELP.iter().map(|(_, keys)| keys.len() as u16 + 2).sum();
-    let width = HELP_WIDTH.min(full.width);
-    let height = (rows + 2).min(full.height);
-    let area = Rect {
-        x: full.x + (full.width - width) / 2,
-        y: full.y + (full.height - height) / 2,
-        width,
-        height,
-    };
-    frame.render_widget(Clear, area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" Keybindings ")
-        .border_style(Style::default().fg(Color::Rgb(100, 140, 230)));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+fn help_lines(width: u16) -> Vec<Line<'static>> {
+    let stacked = width < HELP_WIDTH;
+    let description_room = usize::from(width.saturating_sub(2 + HELP_INDENT as u16)).max(1);
     let mut lines = Vec::new();
     for (section, keys) in HELP {
         lines.push(Line::from(Span::styled(
@@ -977,13 +1144,82 @@ fn draw_help(frame: &mut Frame, full: Rect, scroll: usize) {
                 .add_modifier(Modifier::BOLD),
         )));
         for (key, description) in *keys {
-            lines.push(Line::from(vec![
-                Span::styled(format!("   {key:<24}"), Style::default().fg(MATCH)),
-                Span::styled(description.to_string(), Style::default().fg(PANEL_TEXT)),
-            ]));
+            if !stacked {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("   {key:<24}"), Style::default().fg(MATCH)),
+                    Span::styled(description.to_string(), Style::default().fg(PANEL_TEXT)),
+                ]));
+                continue;
+            }
+            lines.push(Line::from(Span::styled(
+                format!("   {key}"),
+                Style::default().fg(MATCH),
+            )));
+            lines.extend(
+                wrap_words(description, description_room)
+                    .into_iter()
+                    .map(|text| {
+                        Line::from(Span::styled(
+                            format!("{}{text}", " ".repeat(HELP_INDENT)),
+                            Style::default().fg(PANEL_TEXT),
+                        ))
+                    }),
+            );
         }
         lines.push(Line::default());
     }
+    lines
+}
+
+fn help_area(full: Rect) -> Rect {
+    let width = HELP_WIDTH.min(full.width);
+    let rows = help_lines(width).len() as u16;
+    let height = (rows + 2).min(full.height);
+    Rect {
+        x: full.x + (full.width - width) / 2,
+        y: full.y + (full.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+pub fn help_max_scroll(full: Rect) -> usize {
+    let area = help_area(full);
+    help_lines(area.width)
+        .len()
+        .saturating_sub(usize::from(area.height.saturating_sub(2)))
+}
+
+pub fn wrap_words(text: &str, room: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let needed =
+            current.chars().count() + usize::from(!current.is_empty()) + word.chars().count();
+        if !current.is_empty() && needed > room {
+            lines.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn draw_help(frame: &mut Frame, full: Rect, scroll: usize) {
+    let area = help_area(full);
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Keybindings ")
+        .border_style(Style::default().fg(Color::Rgb(100, 140, 230)));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let lines = help_lines(area.width);
     let overflow = lines.len().saturating_sub(inner.height as usize);
     let skipped = scroll.min(overflow);
     frame.render_widget(
@@ -1016,10 +1252,15 @@ fn draw_status(frame: &mut Frame, app: &App, context: &ViewContext, area: Rect) 
         1 => "1 commit".to_string(),
         count => format!("{count} commits"),
     };
-    let text = format!(
-        " {spinner} {} · {} · {count}{}{}  ",
-        context.repo_name, head, loading, sync,
-    );
+    let narrow = compact(area.width);
+    let text = match (narrow, app.status.is_empty()) {
+        (true, false) => format!(" {spinner} "),
+        (true, true) => format!(" {spinner} {head} · {count}{loading}{sync}  "),
+        (false, _) => format!(
+            " {spinner} {} · {} · {count}{}{}  ",
+            context.repo_name, head, loading, sync,
+        ),
+    };
     let tone = match app.status_tone {
         Tone::Info => PANEL_TEXT,
         Tone::Success => SUCCESS,
@@ -1028,7 +1269,11 @@ fn draw_status(frame: &mut Frame, app: &App, context: &ViewContext, area: Rect) 
     let mut spans = Vec::new();
     if app.rebasing {
         spans.push(Span::styled(
-            " REBASING · resolve the conflicts, then git rebase --continue · x abort ",
+            if narrow {
+                " REBASING · x abort "
+            } else {
+                " REBASING · resolve the conflicts, then git rebase --continue · x abort "
+            },
             Style::default()
                 .fg(Color::White)
                 .bg(Color::Rgb(170, 50, 50))
@@ -1050,8 +1295,14 @@ fn draw_picker(frame: &mut Frame, app: &App, full: Rect, remote_icon: &str) {
     let Some(picker) = &app.picker else {
         return;
     };
-    let width = (full.width / 2).max(40).min(full.width);
-    let height = (full.height * 2 / 3).max(6).min(full.height);
+    let (width, height) = if compact(full.width) {
+        (full.width, full.height)
+    } else {
+        (
+            (full.width / 2).max(40).min(full.width),
+            (full.height * 2 / 3).max(6).min(full.height),
+        )
+    };
     let area = Rect {
         x: full.x + (full.width - width) / 2,
         y: full.y + (full.height - height) / 2,
@@ -1315,6 +1566,89 @@ mod tests {
             .collect();
         assert_eq!(text, "M repository.test.ts  …mposant");
         assert_eq!(text.chars().count(), 30);
+    }
+
+    fn screen(buffer: &ratatui::buffer::Buffer) -> String {
+        (0..buffer.area.height)
+            .map(|y| line(buffer, y))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_phone_width_shows_the_branch_inline_before_the_subject() {
+        let buffer = render(&app(), 48, None);
+        let row = line(&buffer, 1);
+        assert!(row.find("main").unwrap() < row.find("Merge-free subject").unwrap());
+    }
+
+    #[test]
+    fn a_phone_width_gives_the_message_most_of_the_row() {
+        let buffer = render(&app(), 48, None);
+        assert!(line(&buffer, 2).contains("feature \u{f109}  Feature work"));
+    }
+
+    #[test]
+    fn a_tall_narrow_terminal_shows_a_summary_of_the_commit_below_the_graph() {
+        let buffer = render_sized(&app(), 48, 40, Some(&detail()));
+        let text = screen(&buffer);
+        assert!(text.contains("2 modified") && !text.contains("authored"));
+    }
+
+    #[test]
+    fn focusing_the_detail_on_a_narrow_terminal_gives_it_the_whole_screen() {
+        let mut app = app();
+        app.panel_visible = false;
+        app.apply(Action::FocusNext, 10);
+        let text = screen(&render_sized(&app, 48, 20, Some(&detail())));
+        assert!(text.contains("authored") && !text.contains("Feature work"));
+    }
+
+    #[test]
+    fn a_narrow_status_bar_shows_the_message_instead_of_the_repository() {
+        let mut app = app();
+        app.succeed("copied the hash");
+        let status = line(&render(&app, 48, None), 18);
+        assert!(status.contains("copied the hash") && !status.contains("kraken"));
+    }
+
+    #[test]
+    fn a_narrow_help_puts_each_description_under_its_key() {
+        let lines: Vec<String> = help_lines(48).iter().map(|line| line.to_string()).collect();
+        let key = lines.iter().position(|line| line.trim() == "z").unwrap();
+        assert_eq!(lines[key + 1].trim(), "center the view on the selection");
+    }
+
+    #[test]
+    fn help_never_scrolls_past_its_last_line() {
+        let full = Rect::new(0, 0, 48, 20);
+        let shown = usize::from(help_area(full).height - 2);
+        assert_eq!(help_max_scroll(full) + shown, help_lines(48).len());
+    }
+
+    #[test]
+    fn words_wrap_without_breaking_them() {
+        assert_eq!(
+            wrap_words("check out a branch of the commit", 12),
+            vec!["check out a", "branch of", "the commit"]
+        );
+    }
+
+    #[test]
+    fn a_tap_on_a_row_selects_it_and_a_second_tap_opens_its_detail() {
+        let mut app = app();
+        app.panel_visible = false;
+        let full = Rect::new(0, 0, 48, 20);
+        let index = row_at(&app, full, 30, 2).unwrap();
+        app.click(index, 10);
+        let selected = app.selected;
+        app.click(index, 10);
+        assert_eq!((selected, app.focus), (1, Focus::Detail));
+    }
+
+    #[test]
+    fn a_tap_below_the_last_commit_selects_nothing() {
+        assert_eq!(row_at(&app(), Rect::new(0, 0, 48, 20), 30, 10), None);
     }
 
     #[test]
